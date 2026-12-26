@@ -1,6 +1,6 @@
 //! MuseBridge core: configuration, path safety, audit log and HTTP API.
 //!
-//! v0.1.0 is intentionally read-only. There is no write, delete or execute
+//! v0.1.x is intentionally read-only. There is no write, delete or execute
 //! endpoint. See `docs/ARCHITECTURE.md` for the v0.2 design.
 
 use anyhow::{Context, Result};
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs::OpenOptions,
     io::Write,
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -63,12 +64,161 @@ impl Config {
         Ok(cfg)
     }
 
+    pub fn new_default() -> Self {
+        Self {
+            bind: default_bind(),
+            token: generate_token(),
+            allowed_roots: Vec::new(),
+            max_read_bytes: default_max_read(),
+            paused: false,
+            audit_log: default_audit(),
+        }
+    }
+
+    /// Save to TOML, preserving any unknown keys already in the file.
+    pub fn save(&self, path: &Path) -> Result<()> {
+        let mut table: toml::Table = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| t.parse::<toml::Table>().ok())
+            .unwrap_or_default();
+        table.insert("bind".into(), toml::Value::String(self.bind.clone()));
+        table.insert("token".into(), toml::Value::String(self.token.clone()));
+        table.insert(
+            "allowed_roots".into(),
+            toml::Value::Array(
+                self.allowed_roots
+                    .iter()
+                    .map(|r| toml::Value::String(r.to_string_lossy().into_owned()))
+                    .collect(),
+            ),
+        );
+        table.insert(
+            "max_read_bytes".into(),
+            toml::Value::Integer(self.max_read_bytes as i64),
+        );
+        table.insert("paused".into(), toml::Value::Boolean(self.paused));
+        table.insert(
+            "audit_log".into(),
+            toml::Value::String(self.audit_log.to_string_lossy().into_owned()),
+        );
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        std::fs::write(path, toml::to_string_pretty(&table)?)
+            .with_context(|| format!("cannot write config {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
+    pub fn add_root(&mut self, input: &str) -> Result<PathBuf> {
+        let root = validate_folder(input)?;
+        if !self.allowed_roots.contains(&root) {
+            self.allowed_roots.push(root.clone());
+        }
+        Ok(root)
+    }
+
+    pub fn remove_root(&mut self, index: usize) -> Option<PathBuf> {
+        if index < self.allowed_roots.len() {
+            Some(self.allowed_roots.remove(index))
+        } else {
+            None
+        }
+    }
+
+    pub fn set_bind(&mut self, input: &str) -> Result<SocketAddr> {
+        let addr = validate_bind(input)?;
+        self.bind = addr.to_string();
+        Ok(addr)
+    }
+
+    pub fn regenerate_token(&mut self) -> String {
+        self.token = generate_token();
+        self.token.clone()
+    }
+
     /// Canonicalized allow-list roots that exist on disk.
     pub fn canonical_roots(&self) -> Vec<PathBuf> {
         self.allowed_roots
             .iter()
             .filter_map(|r| std::fs::canonicalize(r).ok())
             .collect()
+    }
+}
+
+/// Config file that lives next to the executable, so double-clicking the
+/// .exe (or a shortcut to it) always finds/creates the same config.
+pub fn default_config_path() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.join("musebridge.toml")))
+        .unwrap_or_else(|| PathBuf::from("musebridge.toml"))
+}
+
+/// Load the config, creating it with a fresh token and sensible defaults
+/// when it does not exist yet. Returns (config, created).
+pub fn ensure_config(path: &Path) -> Result<(Config, bool)> {
+    if path.exists() {
+        Ok((Config::load(path)?, false))
+    } else {
+        let cfg = Config::new_default();
+        cfg.save(path)?;
+        Ok((cfg, true))
+    }
+}
+
+/// Validate a folder typed/pasted in the UI: must be an existing directory.
+/// Surrounding quotes (Windows "Copy as path") are stripped.
+pub fn validate_folder(input: &str) -> Result<PathBuf> {
+    let cleaned = input.trim().trim_matches('"').trim();
+    if cleaned.is_empty() {
+        anyhow::bail!("path is empty");
+    }
+    let path = Path::new(cleaned);
+    if !path.is_absolute() {
+        anyhow::bail!("path must be absolute, e.g. C:\\Users\\you\\Documents");
+    }
+    let canonical =
+        std::fs::canonicalize(path).with_context(|| format!("folder does not exist: {cleaned}"))?;
+    if !canonical.is_dir() {
+        anyhow::bail!("not a folder: {cleaned}");
+    }
+    Ok(canonical)
+}
+
+/// Validate a bind address typed in the UI ("IP:port").
+pub fn validate_bind(input: &str) -> Result<SocketAddr> {
+    let addr: SocketAddr = input
+        .trim()
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid address, use IP:port e.g. 127.0.0.1:8765"))?;
+    if addr.port() == 0 {
+        anyhow::bail!("port must not be 0");
+    }
+    Ok(addr)
+}
+
+pub fn is_unspecified_bind(bind: &str) -> bool {
+    bind.parse::<SocketAddr>()
+        .map(|a| a.ip().is_unspecified())
+        .unwrap_or(false)
+}
+
+/// Audit log path resolved relative to the config file, not the cwd.
+pub fn audit_path(config: &Config, config_path: &Path) -> PathBuf {
+    if config.audit_log.is_absolute() {
+        config.audit_log.clone()
+    } else {
+        config_path
+            .parent()
+            .map(|d| d.join(&config.audit_log))
+            .unwrap_or_else(|| config.audit_log.clone())
     }
 }
 
@@ -102,13 +252,16 @@ pub fn save_shared_state(path: &Path, state: &SharedState) -> Result<()> {
 pub struct AppState {
     pub config: Arc<Config>,
     pub state_path: PathBuf,
+    pub audit_log: PathBuf,
 }
 
 impl AppState {
     pub fn new(config: Config, config_path: &Path) -> Self {
+        let audit_log = audit_path(&config, config_path);
         Self {
             config: Arc::new(config),
             state_path: state_path_for(config_path),
+            audit_log,
         }
     }
     pub fn is_paused(&self) -> bool {
@@ -125,7 +278,7 @@ impl AppState {
         if let Ok(mut f) = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&self.config.audit_log)
+            .open(&self.audit_log)
         {
             let _ = writeln!(f, "{entry}");
         }
@@ -346,7 +499,18 @@ pub fn router(state: AppState) -> Router {
 }
 
 pub async fn serve(config: Config, config_path: &Path) -> Result<()> {
+    serve_with_shutdown(config, config_path, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+}
+
+pub async fn serve_with_shutdown<F>(config: Config, config_path: &Path, shutdown: F) -> Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
     let bind = config.bind.clone();
+    validate_bind(&bind)?;
     let roots = config.canonical_roots();
     if roots.is_empty() {
         eprintln!("warning: no existing allowed_roots in config; every list/read will be rejected");
@@ -355,15 +519,8 @@ pub async fn serve(config: Config, config_path: &Path) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .with_context(|| format!("cannot bind {bind}"))?;
-    println!(
-        "musebridge {} listening on http://{bind} (read-only)",
-        env!("CARGO_PKG_VERSION")
-    );
-    println!("allowed folders: {}", roots.len());
     axum::serve(listener, router(state))
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown)
         .await?;
     Ok(())
 }
@@ -386,5 +543,67 @@ mod tests {
         assert!(!token_matches("abc124", "abc123"));
         assert!(!token_matches("abc12", "abc123"));
         assert!(!token_matches("", "abc123"));
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "musebridge-lib-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn ensure_config_creates_then_loads() {
+        let dir = temp_dir("ensure");
+        let path = dir.join("musebridge.toml");
+        let (cfg, created) = ensure_config(&path).unwrap();
+        assert!(created);
+        assert!(path.exists());
+        assert_eq!(cfg.token.len(), 64);
+        assert_eq!(cfg.bind, DEFAULT_BIND);
+        let (again, created_again) = ensure_config(&path).unwrap();
+        assert!(!created_again);
+        assert_eq!(again.token, cfg.token);
+    }
+
+    #[test]
+    fn save_and_reload_roots_and_bind_preserving_unknown_keys() {
+        let dir = temp_dir("save");
+        let folder = dir.join("docs");
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = dir.join("musebridge.toml");
+        std::fs::write(&path, "custom_key = \"keep-me\"\n").unwrap();
+        let mut cfg = Config::new_default();
+        cfg.add_root(&folder.to_string_lossy()).unwrap();
+        cfg.set_bind("100.64.1.2:9000").unwrap();
+        cfg.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("keep-me"));
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.bind, "100.64.1.2:9000");
+        assert_eq!(loaded.allowed_roots.len(), 1);
+        assert_eq!(
+            loaded.allowed_roots[0],
+            std::fs::canonicalize(&folder).unwrap()
+        );
+    }
+
+    #[test]
+    fn invalid_folder_and_bind_rejected() {
+        assert!(validate_folder("/definitely/not/here/musebridge").is_err());
+        assert!(validate_folder("relative/path").is_err());
+        assert!(validate_folder("").is_err());
+        assert!(validate_bind("not-an-address").is_err());
+        assert!(validate_bind("127.0.0.1:0").is_err());
+        assert!(validate_bind("127.0.0.1:8765").is_ok());
+        assert!(is_unspecified_bind("0.0.0.0:8765"));
+        assert!(!is_unspecified_bind("127.0.0.1:8765"));
     }
 }
