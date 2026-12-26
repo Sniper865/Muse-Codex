@@ -4,6 +4,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod gui;
+mod tailscale;
 mod tunnel;
 
 use anyhow::Result;

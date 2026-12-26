@@ -215,11 +215,22 @@ enum Page {
     Settings,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ConnectKind {
+    Tailscale,
+    PublicTunnel,
+}
+
 enum TunnelState {
     Off,
-    Connecting,
+    Connecting(ConnectKind),
     Active(String),
     Failed(String),
+}
+
+enum TsEvent {
+    Detected(crate::tailscale::TsStatus),
+    ServeDone(Result<crate::tailscale::ServeOn, String>),
 }
 
 enum TunnelEvent {
@@ -264,6 +275,11 @@ pub struct App {
     copied_until: Option<Instant>,
     tunnel: Option<TunnelHandle>,
     tunnel_state: TunnelState,
+    active_kind: Option<ConnectKind>,
+    serve_https_port: Option<u16>,
+    ts_status: Option<crate::tailscale::TsStatus>,
+    ts_checking: bool,
+    ts_events: Option<mpsc::Receiver<TsEvent>>,
     url_copied_until: Option<Instant>,
     activity: Vec<String>,
     last_activity_read: Instant,
@@ -293,12 +309,18 @@ impl App {
             copied_until: None,
             tunnel: None,
             tunnel_state: TunnelState::Off,
+            active_kind: None,
+            serve_https_port: None,
+            ts_status: None,
+            ts_checking: false,
+            ts_events: None,
             url_copied_until: None,
             activity: Vec::new(),
             last_activity_read: Instant::now() - Duration::from_secs(10),
             tailscale_ip: detect_tailscale_ip(),
         };
         app.maybe_autostart();
+        app.check_tailscale();
         app
     }
 
@@ -462,6 +484,149 @@ impl App {
         }
     }
 
+    fn local_port(&self) -> u16 {
+        self.config
+            .bind
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(8765)
+    }
+
+    /// Both connection paths point at localhost only: Tailscale serve
+    /// proxies to 127.0.0.1, and so does the public tunnel. If the
+    /// bridge was bound elsewhere, move it back.
+    fn ensure_local_bind(&mut self) -> Option<u16> {
+        let port = self.local_port();
+        let local_bind = format!("127.0.0.1:{port}");
+        if self.config.bind != local_bind {
+            self.config.bind = local_bind.clone();
+            self.bind_input = local_bind;
+            if !self.save() {
+                return None;
+            }
+        }
+        self.start_server();
+        Some(port)
+    }
+
+    /// Ask Tailscale how it stands, in a background thread so the
+    /// window never freezes. Result lands in `ts_status`.
+    fn check_tailscale(&mut self) {
+        if self.ts_checking {
+            return;
+        }
+        self.ts_checking = true;
+        let (tx, rx) = mpsc::channel::<TsEvent>();
+        self.ts_events = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(TsEvent::Detected(crate::tailscale::detect()));
+        });
+    }
+
+    /// Primary path (v0.3.0): private https address on the tailnet via
+    /// `tailscale serve`. Runs in a thread with CLI timeouts inside, so
+    /// it always lands in Active or Failed, never Connecting forever.
+    fn start_tailscale(&mut self) {
+        if matches!(self.tunnel_state, TunnelState::Connecting(_))
+            || matches!(self.tunnel_state, TunnelState::Active(_))
+        {
+            return;
+        }
+        if !self.has_folders() {
+            self.message = Some((
+                "Choose a folder first; the bridge needs to be running.".into(),
+                true,
+            ));
+            return;
+        }
+        let Some(port) = self.ensure_local_bind() else {
+            return;
+        };
+        self.tunnel_state = TunnelState::Connecting(ConnectKind::Tailscale);
+        let (tx, rx) = mpsc::channel::<TsEvent>();
+        self.ts_events = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(TsEvent::ServeDone(crate::tailscale::enable_serve(port)));
+        });
+    }
+
+    fn poll_tailscale(&mut self) {
+        let mut events = Vec::new();
+        if let Some(rx) = &self.ts_events {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                TsEvent::Detected(status) => {
+                    self.ts_checking = false;
+                    self.ts_status = Some(status);
+                }
+                TsEvent::ServeDone(Ok(on)) => {
+                    if !matches!(
+                        self.tunnel_state,
+                        TunnelState::Connecting(ConnectKind::Tailscale)
+                    ) {
+                        // Cancelled while connecting: undo the serve
+                        // that just came up instead of going Active.
+                        let local_port = self.local_port();
+                        let https_port = on.https_port;
+                        std::thread::spawn(move || {
+                            let _ = crate::tailscale::disable_serve(https_port, local_port);
+                        });
+                        continue;
+                    }
+                    self.serve_https_port = Some(on.https_port);
+                    self.active_kind = Some(ConnectKind::Tailscale);
+                    self.ts_status = Some(crate::tailscale::TsStatus::Running {
+                        dns_name: on
+                            .url
+                            .trim_start_matches("https://")
+                            .split(':')
+                            .next()
+                            .unwrap_or("")
+                            .to_string(),
+                    });
+                    self.tunnel_state = TunnelState::Active(on.url);
+                }
+                TsEvent::ServeDone(Err(e)) => {
+                    // Only fail the card if we are still connecting;
+                    // the user may have cancelled meanwhile.
+                    if matches!(
+                        self.tunnel_state,
+                        TunnelState::Connecting(ConnectKind::Tailscale)
+                    ) {
+                        self.tunnel_state = TunnelState::Failed(e);
+                    }
+                    self.check_tailscale();
+                }
+            }
+        }
+    }
+
+    /// Disconnect whichever path is active. For Tailscale this turns
+    /// off exactly our serve handler (never `serve reset`).
+    fn stop_connection(&mut self) {
+        if let Some(https_port) = self.serve_https_port.take() {
+            let local_port = self.local_port();
+            std::thread::spawn(move || {
+                let _ = crate::tailscale::disable_serve(https_port, local_port);
+            });
+        }
+        self.stop_tunnel();
+    }
+
+    /// Synchronous best-effort disconnect for app exit.
+    fn stop_connection_blocking(&mut self) {
+        if let Some(https_port) = self.serve_https_port.take() {
+            let _ = crate::tailscale::disable_serve(https_port, self.local_port());
+        }
+        self.stop_tunnel();
+    }
+
+    /// Secondary path: temporary public tunnel, no Tailscale needed.
     fn start_tunnel(&mut self) {
         if self.tunnel.is_some() {
             return;
@@ -473,24 +638,9 @@ impl App {
             ));
             return;
         }
-        // The tunnel only ever points at localhost. If the bridge was
-        // bound to a Tailscale address, move it back to 127.0.0.1.
-        let port = self
-            .config
-            .bind
-            .rsplit(':')
-            .next()
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(8765);
-        let local_bind = format!("127.0.0.1:{port}");
-        if self.config.bind != local_bind {
-            self.config.bind = local_bind.clone();
-            self.bind_input = local_bind;
-            if !self.save() {
-                return;
-            }
-        }
-        self.start_server();
+        let Some(port) = self.ensure_local_bind() else {
+            return;
+        };
 
         // Plain SSH to localhost.run using the OpenSSH client Windows
         // already ships; nothing is downloaded.
@@ -543,7 +693,7 @@ impl App {
                     started: Instant::now(),
                     last_log: None,
                 });
-                self.tunnel_state = TunnelState::Connecting;
+                self.tunnel_state = TunnelState::Connecting(ConnectKind::PublicTunnel);
             }
             Err(e) => {
                 self.tunnel_state = TunnelState::Failed(format!(
@@ -559,6 +709,7 @@ impl App {
             let _ = handle.child.kill();
             let _ = handle.child.wait();
         }
+        self.active_kind = None;
         self.tunnel_state = TunnelState::Off;
     }
 
@@ -572,6 +723,7 @@ impl App {
         for ev in events {
             match ev {
                 TunnelEvent::Url(url) => {
+                    self.active_kind = Some(ConnectKind::PublicTunnel);
                     self.tunnel_state = TunnelState::Active(url);
                 }
                 TunnelEvent::Log(line) => {
@@ -601,11 +753,13 @@ impl App {
                     });
                 }
                 Ok(None) => {
-                    if matches!(self.tunnel_state, TunnelState::Connecting)
-                        && handle.started.elapsed() > Duration::from_secs(45)
+                    if matches!(
+                        self.tunnel_state,
+                        TunnelState::Connecting(ConnectKind::PublicTunnel)
+                    ) && handle.started.elapsed() > Duration::from_secs(45)
                     {
                         failure = Some(
-                            "The tunnel did not produce an address in 45 seconds. Check your internet connection and try again."
+                            "The public tunnel did not produce an address in 45 seconds. Check your internet connection, or use Tailscale instead: it is the recommended, private way."
                                 .into(),
                         );
                     }
@@ -694,7 +848,7 @@ impl App {
             ui.label(serif("Your Muse, at home on this PC", 30.0));
             ui.add_space(8.0);
             ui.label(muted_text(
-                "Two steps and your Muse can see the folders you choose. Read-only, nothing to install.",
+                "Two steps and your Muse can see the folders you choose, over your private Tailscale network. Read-only.",
             ));
             ui.add_space(28.0);
         });
@@ -746,48 +900,201 @@ impl App {
                 );
             });
             ui.add_space(12.0);
-            match self.tunnel_state.clone_shallow() {
-                TunnelState::Off => {
-                    let enabled = self.has_folders();
-                    let button = egui::Button::new(
-                        egui::RichText::new("Connect your Muse")
-                            .size(16.5)
-                            .color(CARD),
+            self.connect_controls(ui);
+        });
+        self.message_line(ui);
+    }
+
+    /// Where Tailscale stands, in plain language, with the next step.
+    fn tailscale_status_block(&mut self, ui: &mut egui::Ui) {
+        use crate::tailscale::TsStatus;
+        if self.ts_checking && self.ts_status.is_none() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(muted_text("Checking Tailscale…"));
+            });
+            return;
+        }
+        match self.ts_status.clone() {
+            None => {}
+            Some(TsStatus::Running { dns_name }) => {
+                ui.horizontal(|ui| {
+                    status_dot(ui, GREEN);
+                    ui.label(body(&format!(
+                        "Tailscale connected — this PC is {dns_name}"
+                    )));
+                });
+            }
+            Some(TsStatus::NotInstalled) => {
+                ui.label(
+                    egui::RichText::new(
+                        "Tailscale is not installed on this PC yet. It is free and takes a minute: install it, sign in, then come back here.",
                     )
-                    .fill(if enabled { ACCENT } else { MUTED })
-                    .corner_radius(12.0);
-                    if ui
-                        .add_enabled(enabled, button)
-                        .on_disabled_hover_text("Choose a folder first")
-                        .clicked()
-                    {
-                        self.start_tunnel();
+                    .size(14.0)
+                    .color(AMBER),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, "Download Tailscale for Windows").clicked() {
+                        ui.ctx()
+                            .open_url(egui::OpenUrl::new_tab(crate::tailscale::DOWNLOAD_URL));
                     }
-                    ui.add_space(10.0);
-                    ui.label(muted_text(
-                        "Creates a temporary public address for this PC. It is protected by your token, changes every time, and stops working when you disconnect or close the app.",
-                    ));
+                    if quiet_button(ui, "Check again").clicked() {
+                        self.check_tailscale();
+                    }
+                });
+            }
+            Some(TsStatus::NeedsLogin(auth)) => {
+                ui.label(
+                    egui::RichText::new(
+                        "Tailscale is installed but needs you to sign in. Sign in, then come back here.",
+                    )
+                    .size(14.0)
+                    .color(AMBER),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if let Some(url) = auth {
+                        if secondary_button(ui, "Sign in to Tailscale").clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                        }
+                    }
+                    if quiet_button(ui, "Check again").clicked() {
+                        self.check_tailscale();
+                    }
+                });
+            }
+            Some(TsStatus::Stopped) => {
+                ui.label(
+                    egui::RichText::new(
+                        "Tailscale is installed but stopped. Open Tailscale and connect it, then come back here.",
+                    )
+                    .size(14.0)
+                    .color(AMBER),
+                );
+                ui.add_space(8.0);
+                if quiet_button(ui, "Check again").clicked() {
+                    self.check_tailscale();
                 }
-                TunnelState::Connecting => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(body("Connecting…"));
-                    });
+            }
+            Some(TsStatus::NoMagicDns) => {
+                ui.label(
+                    egui::RichText::new(
+                        "MagicDNS is off for your tailnet, so this PC has no private https name yet. Turn on MagicDNS and HTTPS Certificates in the Tailscale admin console, then come back here.",
+                    )
+                    .size(14.0)
+                    .color(AMBER),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, "Open Tailscale DNS settings").clicked() {
+                        ui.ctx()
+                            .open_url(egui::OpenUrl::new_tab(crate::tailscale::ADMIN_DNS_URL));
+                    }
+                    if quiet_button(ui, "Check again").clicked() {
+                        self.check_tailscale();
+                    }
+                });
+            }
+            Some(TsStatus::Error(e)) => {
+                ui.label(egui::RichText::new(e).size(14.0).color(RED));
+                ui.add_space(8.0);
+                if quiet_button(ui, "Check again").clicked() {
+                    self.check_tailscale();
                 }
-                TunnelState::Active(url) => {
-                    self.connected_block(ui, &url);
+            }
+        }
+    }
+
+    /// The Connect card body, shared by setup and Home. Tailscale is
+    /// the primary, private path; the public tunnel is secondary and
+    /// clearly marked as such.
+    fn connect_controls(&mut self, ui: &mut egui::Ui) {
+        match self.tunnel_state.clone_shallow() {
+            TunnelState::Active(url) => {
+                self.connected_block(ui, &url);
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, "Disconnect").clicked() {
+                        self.stop_connection();
+                    }
+                    let pause_label = if self.paused {
+                        "Resume access"
+                    } else {
+                        "Pause access"
+                    };
+                    if secondary_button(ui, pause_label).clicked() {
+                        self.toggle_pause();
+                    }
+                });
+                if self.paused {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Access is paused; your Muse cannot read anything right now.",
+                        )
+                        .color(AMBER),
+                    );
                 }
-                TunnelState::Failed(e) => {
-                    ui.label(egui::RichText::new(format!("Connection failed: {e}")).color(RED));
-                    ui.add_space(10.0);
-                    if primary_button(ui, "Try again").clicked() {
+            }
+            TunnelState::Connecting(kind) => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(body(match kind {
+                        ConnectKind::Tailscale => {
+                            "Connecting over Tailscale… (first time can take up to a minute while the certificate is issued)"
+                        }
+                        ConnectKind::PublicTunnel => "Connecting the public tunnel…",
+                    }));
+                });
+                ui.add_space(10.0);
+                if secondary_button(ui, "Cancel").clicked() {
+                    self.stop_connection();
+                }
+            }
+            TunnelState::Off => {
+                self.tailscale_status_block(ui);
+                ui.add_space(12.0);
+                let enabled = self.has_folders();
+                let button = egui::Button::new(
+                    egui::RichText::new("Connect your Muse")
+                        .size(16.5)
+                        .color(CARD),
+                )
+                .fill(if enabled { ACCENT } else { MUTED })
+                .corner_radius(12.0);
+                if ui
+                    .add_enabled(enabled, button)
+                    .on_disabled_hover_text("Choose a folder first")
+                    .clicked()
+                {
+                    self.start_tailscale();
+                }
+                ui.add_space(10.0);
+                ui.label(muted_text(
+                    "Private address on your Tailscale network, https://this-pc.your-tailnet.ts.net — only your devices and your Muse can reach it. Nothing is exposed to the internet.",
+                ));
+                ui.add_space(8.0);
+                if quiet_button(ui, "No Tailscale? Use a temporary public tunnel instead").clicked()
+                {
+                    self.start_tunnel();
+                }
+            }
+            TunnelState::Failed(e) => {
+                ui.label(egui::RichText::new(format!("Connection failed: {e}")).color(RED));
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "Try again with Tailscale").clicked() {
+                        self.tunnel_state = TunnelState::Off;
+                        self.start_tailscale();
+                    }
+                    if quiet_button(ui, "Use public tunnel instead").clicked() {
                         self.tunnel_state = TunnelState::Off;
                         self.start_tunnel();
                     }
-                }
+                });
             }
-        });
-        self.message_line(ui);
+        }
     }
 
     /// Address + what to do with it, shared by setup and Home.
@@ -844,7 +1151,10 @@ impl App {
         });
         ui.add_space(12.0);
         ui.label(muted_text(
-            "Paste the address to your Muse. When it asks for the token, enter it in the secure card it shows you — never paste the token in chat.",
+            match self.active_kind {
+                Some(ConnectKind::PublicTunnel) => "This is a temporary public address, protected by your token; it changes every time and dies when you disconnect. Paste it to your Muse, and enter the token only in the secure card it shows you — never in chat.",
+                _ => "Private Tailscale address: only your tailnet can reach it. Paste it to your Muse, and enter the token only in the secure card it shows you — never in chat.",
+            },
         ));
     }
 
@@ -857,72 +1167,10 @@ impl App {
         ui.add_space(20.0);
 
         // Connection
-        card(ui, |ui| match self.tunnel_state.clone_shallow() {
-            TunnelState::Active(url) => {
-                self.connected_block(ui, &url);
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if secondary_button(ui, "Disconnect").clicked() {
-                        self.stop_tunnel();
-                    }
-                    let pause_label = if self.paused {
-                        "Resume access"
-                    } else {
-                        "Pause access"
-                    };
-                    if secondary_button(ui, pause_label).clicked() {
-                        self.toggle_pause();
-                    }
-                });
-                if self.paused {
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new(
-                            "Access is paused; your Muse cannot read anything right now.",
-                        )
-                        .color(AMBER),
-                    );
-                }
-            }
-            TunnelState::Connecting => {
-                card_title(ui, "Connect your Muse");
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label(body("Connecting…"));
-                });
-                ui.add_space(10.0);
-                if secondary_button(ui, "Cancel").clicked() {
-                    self.stop_tunnel();
-                }
-            }
-            TunnelState::Off => {
-                card_title(ui, "Connect your Muse");
-                let (dot, label) = match &self.state {
-                    ServerState::Running if self.paused => (AMBER, "Paused"),
-                    ServerState::Running => (
-                        GREEN,
-                        "Ready — your Muse can connect when you turn the tunnel on",
-                    ),
-                    ServerState::Waiting => (AMBER, "Waiting for a folder"),
-                    ServerState::Stopped => (MUTED, "Stopped"),
-                    ServerState::Failed(_) => (RED, "Could not start"),
-                };
-                ui.horizontal(|ui| {
-                    status_dot(ui, dot);
-                    ui.label(body(label));
-                });
-                if let ServerState::Failed(e) = &self.state {
-                    ui.add_space(6.0);
-                    ui.label(egui::RichText::new(e.clone()).color(RED));
-                }
-                ui.add_space(14.0);
-                if big_primary_button(ui, "Connect your Muse").clicked() {
-                    self.start_tunnel();
-                }
-                ui.add_space(10.0);
-                ui.label(muted_text(
-                        "Temporary public address protected by your token; it changes every time and dies when you disconnect. Prefer no public address? Use Tailscale in Settings.",
-                    ));
+        card(ui, |ui| {
+            card_title(ui, "Connect your Muse");
+            self.connect_controls(ui);
+            if matches!(self.tunnel_state, TunnelState::Off) {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let pause_label = if self.paused {
@@ -941,14 +1189,9 @@ impl App {
                         self.maybe_autostart();
                     }
                 });
-            }
-            TunnelState::Failed(e) => {
-                card_title(ui, "Connect your Muse");
-                ui.label(egui::RichText::new(format!("Connection failed: {e}")).color(RED));
-                ui.add_space(10.0);
-                if primary_button(ui, "Try again").clicked() {
-                    self.tunnel_state = TunnelState::Off;
-                    self.start_tunnel();
+                if let ServerState::Failed(e) = &self.state {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(e.clone()).color(RED));
                 }
             }
         });
@@ -1209,7 +1452,7 @@ impl App {
         card(ui, |ui| {
             card_title(ui, "Connection address");
             ui.label(muted_text(
-                "127.0.0.1 is this PC only, which is what the tunnel uses. For Tailscale, use this PC's 100.x address so your Muse reaches it over your private network instead.",
+                "127.0.0.1 is this PC only — that is correct: Connect your Muse publishes it privately as https://this-pc.your-tailnet.ts.net through Tailscale serve. You do not need the 100.x address, and a Muse cannot use its saved token over a plain IP address.",
             ));
             if let Some(ip) = self.tailscale_ip.clone() {
                 ui.add_space(10.0);
@@ -1246,7 +1489,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(
-                        "0.0.0.0 exposes the bridge to your whole local network. Use your Tailscale 100.x address instead.",
+                        "0.0.0.0 exposes the bridge to your whole local network. Keep 127.0.0.1 and connect through Tailscale instead.",
                     )
                     .color(RED),
                 );
@@ -1287,7 +1530,7 @@ impl TunnelState {
     fn clone_shallow(&self) -> TunnelState {
         match self {
             TunnelState::Off => TunnelState::Off,
-            TunnelState::Connecting => TunnelState::Connecting,
+            TunnelState::Connecting(kind) => TunnelState::Connecting(*kind),
             TunnelState::Active(url) => TunnelState::Active(url.clone()),
             TunnelState::Failed(e) => TunnelState::Failed(e.clone()),
         }
@@ -1298,6 +1541,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_server();
         self.poll_tunnel();
+        self.poll_tailscale();
         self.refresh_activity();
         ui.ctx().request_repaint_after(Duration::from_millis(500));
 
@@ -1354,7 +1598,7 @@ impl eframe::App for App {
                     let (dot, text) = match &self.tunnel_state {
                         TunnelState::Active(_) if self.paused => (AMBER, "Paused"),
                         TunnelState::Active(_) => (GREEN, "Connected"),
-                        TunnelState::Connecting => (AMBER, "Connecting"),
+                        TunnelState::Connecting(_) => (AMBER, "Connecting"),
                         TunnelState::Failed(_) => (RED, "Connection failed"),
                         TunnelState::Off => match &self.state {
                             ServerState::Running if self.paused => (AMBER, "Paused"),
@@ -1391,7 +1635,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        self.stop_tunnel();
+        // Closing the app disconnects: public tunnel dies with its ssh,
+        // and our Tailscale serve handler is turned off (only ours).
+        self.stop_connection_blocking();
         self.stop_server();
     }
 }
