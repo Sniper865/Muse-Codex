@@ -21,7 +21,8 @@ Tailscale account compromise.
 
 ## Hardening checklist for users
 
-- Bind only to `127.0.0.1` or your `100.x` Tailscale address. Never `0.0.0.0`.
+- Bind only to `127.0.0.1`. Connect publishes it inside your tailnet via
+  `tailscale serve` (HTTPS MagicDNS name), never Funnel. Never `0.0.0.0`.
 - Keep `allowed_roots` as narrow as possible.
 - Treat the token like a password; rotate with `musecodex init --force`.
 - Pause access (`p` in the TUI) when you do not need it.

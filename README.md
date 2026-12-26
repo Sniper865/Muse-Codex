@@ -4,8 +4,10 @@
 
 Muse Codex is a small native desktop app that gives your own personal Muse
 hands on your computer — the folders and projects you authorize, over your
-private [Tailscale](https://tailscale.com) network — or, if you don't want
-Tailscale, through the built-in outbound tunnel (see below). It is the same Muse you already talk to, with your memory and
+private [Tailscale](https://tailscale.com) network. That is the recommended
+way to connect: private, stable, nothing exposed to the internet. A
+temporary public tunnel remains as a secondary option if you don't want
+Tailscale (see below). It is the same Muse you already talk to, with your memory and
 your chats; Muse Codex is simply its home on your PC.
 
 The architecture is **brain in the cloud, hands on your PC**: your Muse
@@ -16,8 +18,8 @@ trip per file, so it feels fast.
 Written in Rust as a single lightweight binary with a warm, clean window:
 connection status, your folders as cards, a log of what your Muse has read,
 and settings. Setup is two steps: choose a folder, press Connect. The current version is **read-only by design**: no writing, no deleting, no
-executing. Write support with in-window approval is planned for v0.3, and
-command execution with per-command approval for v0.4 (see Roadmap).
+executing. Write support with in-window approval is planned for v0.4, and
+command execution with per-command approval for v0.5 (see Roadmap).
 
 > Formerly **MuseBridge**, renamed to **Muse Codex** in v0.2.0. Your old
 > `musebridge.toml` is migrated automatically, token and folders preserved.
@@ -27,15 +29,16 @@ command execution with per-command approval for v0.4 (see Roadmap).
 
 The official Muse desktop app is not available everywhere yet. Muse Codex is
 a community bridge for the gap: your Muse runs in Meta's cloud, your files
-live on your PC, and either Tailscale or the built-in tunnel provides the
-path between them. Muse Codex is the small, auditable program on your PC that decides
+live on your PC, and your private Tailscale network provides the path
+between them. Muse Codex is the small, auditable program on your PC that decides
 exactly what can be read.
 
 ## Security model in one paragraph
 
-Muse Codex only listens where you tell it (default `127.0.0.1`; for Tailscale,
-your machine's `100.x` tailnet address — never `0.0.0.0`, and the app warns
-you if you try). Every request except a minimal `GET /health` needs a bearer
+Muse Codex only listens on `127.0.0.1` (never `0.0.0.0`, and the app warns
+you if you try). Connecting publishes that local port inside your tailnet
+only, as `https://<your-pc>.<your-tailnet>.ts.net` through
+`tailscale serve` — never Tailscale Funnel, nothing on the public internet. Every request except a minimal `GET /health` needs a bearer
 token. Only folders in your allow-list can be read; paths are canonicalized,
 so `..` traversal and symlinks escaping the allow-list are rejected. You can
 pause access instantly from the window. Every operation is appended to an
@@ -45,30 +48,47 @@ for 15 minutes) and logged, without recording the attempted token.
 
 ## Quick start (no terminal needed)
 
-1. Download the Windows zip from
+1. Install [Tailscale for Windows](https://tailscale.com/download/windows),
+   sign in, and approve your Muse as a device on your tailnet when it asks.
+   In the Tailscale admin console, **DNS** page, make sure **MagicDNS** and
+   **HTTPS Certificates** are enabled — that is what gives your PC its
+   private `https://<your-pc>.<your-tailnet>.ts.net` name.
+2. Download the Windows zip from
    [Releases](https://github.com/Sniper865/Muse-Codex/releases) and extract it.
-2. **Open `musecodex.exe`**. On first run
-   it creates `musecodex.toml` next to the app, with a fresh random token,
-   and opens the window.
-3. Copy your token from the Home screen and give it to your Muse.
-4. In **Folders**, choose a folder your Muse may see. The bridge starts
-   automatically.
-5. Connect your Muse, two ways:
-   - **Built-in tunnel (no Tailscale, no ports to open):** on the Home
-     screen, **Connect your Muse → Turn on tunnel**. The app opens an SSH
-     tunnel to [localhost.run](https://localhost.run) using the OpenSSH
-     client Windows already includes — nothing is downloaded — and shows a
-     temporary public `https://….lhr.life` address. Give that address and
-     your token to your Muse. Be aware: the address is on the internet,
-     protected by your token and the failed-attempt rate limit; it changes
-     every time you turn the tunnel on and stops working when you turn it
-     off or close the app. (v0.2.1 used a Cloudflare Quick Tunnel instead;
-     Cloudflare blocked Muse's requests to trycloudflare.com, so it was
-     replaced in v0.2.2.)
-   - **Tailscale (more private):** in **Settings**, if Tailscale is
-     detected the app offers your `100.x` address with one click, so your
-     Muse reaches the bridge over your private network and nothing is
-     exposed to the internet.
+3. **Open `musecodex.exe`**. On first run it creates `musecodex.toml` next to
+   the app, with a fresh random token, and opens the window.
+4. Choose a folder your Muse may see.
+5. Press **Connect your Muse**. The app checks Tailscale, turns on
+   `tailscale serve` for the bridge, and shows your private address,
+   `https://<your-pc>.<your-tailnet>.ts.net`, ready to copy. If Tailscale is
+   missing, signed out, or MagicDNS/HTTPS is off, the window says exactly
+   that and what to do next — it never sits in "Connecting…" forever.
+6. Paste the address to your Muse. When it asks for the token, copy the
+   token from the app and enter it only in the secure card your Muse shows
+   you — never in chat. The token stays hidden in the app unless you
+   explicitly reveal it.
+7. **Disconnect** (or closing the app) turns off exactly the serve handler
+   Muse Codex created. It never runs `tailscale serve reset`, so serves
+   belonging to other programs are untouched. If port 443 is already
+   served by something else, Muse Codex uses 8443 instead of taking over.
+
+That address is stable across restarts, private to your tailnet, and has a
+real certificate — which is also the only shape a Muse can use with a
+token saved in its secure card. A `100.x` IP address or plain http cannot
+carry that credential, so don't use those.
+
+### Without Tailscale (secondary option)
+
+**No Tailscale? Use a temporary public tunnel instead** on the Home screen
+opens an SSH tunnel to [localhost.run](https://localhost.run) using the
+OpenSSH client Windows already includes — nothing is downloaded — and shows
+a temporary public `https://….lhr.life` address. Be aware: that address is
+on the internet, protected by your token and the failed-attempt rate
+limit; it changes every time and dies when you disconnect or close the
+app. It can also fail on networks that block outbound SSH, which is why
+Tailscale is the recommended way. (v0.2.1 used a Cloudflare Quick Tunnel;
+Cloudflare blocked Muse's requests to trycloudflare.com, so it was
+replaced in v0.2.2.)
 
 ### Advanced (optional)
 
@@ -105,10 +125,13 @@ oversized or binary files are rejected.
 
 ## Roadmap
 
-- **v0.3 — writing with approval**: your Muse proposes a change, you see
+- **v0.3 — Tailscale first** (this release): private https MagicDNS address
+  via `tailscale serve`, clear setup states, public tunnel demoted to a
+  secondary option.
+- **v0.4 — writing with approval**: your Muse proposes a change, you see
   the diff in the window and approve or deny it. Automatic backup before
   every modification; deletes go to a Muse Codex trash, never unlink.
-- **v0.4 — commands with approval**: your Muse proposes a command, you
+- **v0.5 — commands with approval**: your Muse proposes a command, you
   approve it in the window before anything runs, with output shown and
   logged.
 - Later: tray mode, signed releases.
@@ -128,24 +151,49 @@ Muse Codex trabaja localmente (árbol de carpetas, búsqueda de texto y lectura
 de varios archivos en una sola petición), así va rápido. Ventana cálida y clara
 con estado de conexión, tus carpetas, registro de lo que ha leído y ajustes;
 el setup son dos pasos: elegir carpeta y pulsar Connect. La versión actual es
-de solo lectura; la escritura con aprobación en la ventana llegará en la v0.3
-y los comandos con aprobación en la v0.4, que es donde la velocidad local se
+de solo lectura; la escritura con aprobación en la ventana llegará en la v0.4
+y los comandos con aprobación en la v0.5, que es donde la velocidad local se
 nota de verdad.
 
-Uso: descarga el ZIP de Windows, descomprímelo y abre
-`musecodex.exe`. La primera vez crea la configuración junto a la app con un
-token nuevo: cópialo y dáselo a tu Muse, elige una carpeta y el puente
-arranca solo. Sin terminal ni comandos.
+Uso paso a paso:
 
-Sin Tailscale: en la pantalla principal, **Connect your Muse → Turn on
-tunnel** activa el túnel integrado (SSH a localhost.run con el cliente
-OpenSSH que ya trae Windows, sin descargar nada) y te da una dirección
-pública temporal `https://….lhr.life` para pasársela a tu Muse junto al
-token. La dirección queda en internet protegida por el token (con límite de
-intentos fallidos), cambia en cada arranque y deja de funcionar al apagar
-el túnel o cerrar la app. Tailscale sigue siendo la opción más privada. Antes se llamaba MuseBridge; tu
-configuración anterior se migra sola. Proyecto comunitario, sin afiliación
-con Meta ni OpenAI.
+1. Instala [Tailscale para Windows](https://tailscale.com/download/windows),
+   inicia sesión y aprueba a tu Muse como dispositivo de tu red privada
+   cuando te lo pida. En la consola de administración de Tailscale, página
+   **DNS**, activa **MagicDNS** y **HTTPS Certificates**: eso le da a tu PC
+   su nombre privado `https://<tu-pc>.<tu-tailnet>.ts.net`.
+2. Descarga el ZIP de Windows, descomprímelo y abre `musecodex.exe`. La
+   primera vez crea la configuración junto a la app con un token nuevo.
+3. Elige una carpeta que tu Muse pueda ver.
+4. Pulsa **Connect your Muse**. La app comprueba Tailscale, activa
+   `tailscale serve` para el puente y te muestra tu dirección privada
+   `https://<tu-pc>.<tu-tailnet>.ts.net`, lista para copiar. Si falta
+   Tailscale, no has iniciado sesión o MagicDNS/HTTPS está apagado, la
+   ventana te lo dice en claro y qué hacer; nunca se queda en
+   «Connecting…» para siempre.
+5. Pega la dirección a tu Muse. Cuando te pida el token, cópialo de la
+   app y mételo solo en la tarjeta segura que te muestre, nunca en el
+   chat. El token permanece oculto en la app salvo que lo muestres tú.
+6. Al desconectar o cerrar la app se apaga solo el serve que creó Muse
+   Codex; nunca se ejecuta `tailscale serve reset`, así que los serves de
+   otros programas no se tocan. Si el puerto 443 ya lo sirve otra cosa,
+   Muse Codex usa el 8443 en vez de quitarle el sitio.
+
+Esa dirección es estable, privada dentro de tu red de Tailscale y con
+certificado real: es además la única forma en la que un Muse puede usar
+el token guardado en su tarjeta segura. Una IP `100.x` o http a secas no
+pueden llevar esa credencial, así que no uses eso.
+
+Sin Tailscale (opción secundaria): **No Tailscale? Use a temporary public
+tunnel instead** abre un túnel SSH a localhost.run con el cliente OpenSSH
+que ya trae Windows y te da una dirección pública temporal
+`https://….lhr.life`. Esa dirección queda en internet protegida por el
+token, cambia en cada arranque y muere al desconectar; además puede fallar
+en redes que bloquean el SSH saliente. Por eso Tailscale es la vía
+recomendada. La escritura con aprobación llegará en la v0.4 y los comandos
+con aprobación en la v0.5. Antes se llamaba MuseBridge; tu configuración
+anterior se migra sola. Proyecto comunitario, sin afiliación con Meta ni
+OpenAI.
 
 ## License
 
