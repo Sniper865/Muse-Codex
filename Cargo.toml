@@ -1,6 +1,6 @@
 [package]
 name = "musecodex"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "A small, secure bridge with editor, projects and write-with-approval that lets your personal Muse reach folders on your own PC over your private Tailscale network."
 license = "MIT"
