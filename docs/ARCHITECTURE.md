@@ -137,3 +137,33 @@ Each phase keeps the human as the approver in the window.
   with the user's normal privileges and cannot be undone.
 - Projects and files can be created, renamed and deleted (to the app
   trash) from the window; icons are Phosphor via egui-phosphor.
+
+### v0.6 — Claude-clean interface, auto-connect (shipped)
+
+- Interface redesigned clean like Claude, in Spanish: narrow sidebar
+  (Nuevo, Buscar, Proyectos, chat/session list with truncated titles,
+  small connection/permission/version status at the bottom), centered
+  greeting and rounded composer with in-box send button on a new chat,
+  user bubbles right, Muse replies as plain text left, no giant
+  cards anywhere. Dark theme by default; warm-cream light theme in
+  Settings (`theme = "dark" | "light"` in the config).
+- Auto-connect on open: with `auto_connect` on (default), folders
+  authorized and a first manual connection already done
+  (`has_connected_once`; configs predating v0.6 count as connected),
+  opening the app starts the local server and `tailscale serve` in a
+  background retry thread (up to two minutes while Tailscale itself
+  starts), so it also works when the window opens minimized.
+  Pressing Disconnect/Cancel sets `user_disconnected` and is
+  remembered across restarts until the user presses Connect again.
+- Optional start with Windows: per-user `HKCU\...\Run` entry written
+  with `reg.exe` (no admin), re-applied on launch so Velopack updates
+  never leave a stale path; `--minimized` opens to the taskbar (no
+  tray icon: eframe/egui has no tray support).
+- `POST /v1/write` into folders that do not exist yet creates the
+  parent folders on approval: the deepest existing ancestor must
+  canonicalize inside the allow-list and every missing component must
+  be a plain name, so `..` and symlink escapes stay refused.
+- `tailscale serve` output is streamed while it runs; when HTTPS
+  Certificates are not enabled, the consent link the CLI prints is
+  surfaced immediately (with a button to open it) instead of being
+  killed silently at the 60 s timeout.
