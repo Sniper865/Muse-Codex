@@ -564,6 +564,35 @@ async fn chat_inbox_flow_order_reply_done() {
 }
 
 #[tokio::test]
+async fn inbox_wait_returns_when_order_arrives() {
+    let fx = fixture();
+    let config_path = fx._dir.join("musecodex.toml");
+    let chat = musecodex::create_chat(&config_path, None).unwrap();
+    // Empty inbox with timeout 0 answers at once, no orders.
+    let (status, body) = get_json(app(&fx, false, 1024), "/v1/inbox/wait?timeout=0").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["orders"].as_array().unwrap().len(), 0);
+    // An order written while waiting wakes the long-poll.
+    let writer_path = config_path.clone();
+    let chat_id = chat.id.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        musecodex::add_user_message(&writer_path, &chat_id, "Orden al instante").unwrap();
+    });
+    let started = std::time::Instant::now();
+    let (status, body) = get_json(app(&fx, false, 1024), "/v1/inbox/wait?timeout=10").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["orders"].as_array().unwrap().len(), 1);
+    assert_eq!(body["orders"][0]["text"], "Orden al instante");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    // No token, no wait.
+    assert_eq!(
+        get(app(&fx, false, 1024), "/v1/inbox/wait", None).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
 async fn command_asks_first_then_runs_with_output_on_approval() {
     let fx = fixture();
     let (status, body) = post_json(
