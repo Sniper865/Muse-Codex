@@ -1,6 +1,6 @@
-# Contributing to MuseBridge
+# Contributing to Muse Codex
 
-Thanks for helping. MuseBridge is security-sensitive software: a bug here can
+Thanks for helping. Muse Codex is security-sensitive software: a bug here can
 expose someone's files. Please keep that in mind.
 
 ## Ground rules
