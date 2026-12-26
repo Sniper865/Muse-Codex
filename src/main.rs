@@ -6,6 +6,7 @@
 mod gui;
 mod tailscale;
 mod tunnel;
+mod update;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -16,10 +17,10 @@ use std::path::PathBuf;
 #[command(
     name = "musecodex",
     version,
-    about = "Secure read-only bridge so your personal Muse can reach folders on your own PC over your private Tailscale network."
+    about = "Secure bridge with editor, projects and write-with-approval so your personal Muse can reach folders on your own PC over your private Tailscale network."
 )]
 struct Cli {
-    /// Path to the config file (default: musecodex.toml next to the executable)
+    /// Path to the config file (default: %AppData%\\MuseCodex\\musecodex.toml)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -34,7 +35,7 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    /// Start the HTTP server (read-only)
+    /// Start the HTTP server
     Serve,
     /// Open the desktop GUI (same as running with no arguments)
     Gui,
@@ -87,6 +88,9 @@ fn attach_parent_console() {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Velopack first: during install/update/uninstall it re-launches
+    // this exe with special arguments and exits from inside run().
+    velopack::VelopackApp::build().run();
     #[cfg(windows)]
     if std::env::args().len() > 1 {
         attach_parent_console();

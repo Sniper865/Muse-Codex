@@ -9,11 +9,13 @@
 use anyhow::Result;
 use eframe::egui;
 use musecodex::{
-    audit_path, is_unspecified_bind, load_shared_state, save_shared_state, state_path_for,
-    validate_bind, Config, SharedState,
+    approve_proposal, audit_path, is_unspecified_bind, load_proposals, load_shared_state,
+    proposals_path, reject_proposal, save_shared_state, state_path_for, undo_proposal,
+    validate_bind, AllowRule, Config, Proposal, ProposalKind, ProposalStatus, SharedState,
 };
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -211,8 +213,16 @@ fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
 enum Page {
     Status,
     Folders,
+    Editor,
+    Approvals,
     Activity,
     Settings,
+}
+
+struct OpenFile {
+    path: PathBuf,
+    content: String,
+    saved: String,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -284,6 +294,21 @@ pub struct App {
     activity: Vec<String>,
     last_activity_read: Instant,
     tailscale_ip: Option<String>,
+    // Editor / projects
+    editor_project: Option<PathBuf>,
+    expanded_dirs: HashSet<PathBuf>,
+    open_files: Vec<OpenFile>,
+    active_tab: usize,
+    file_filter: String,
+    text_search: String,
+    text_results: Vec<(PathBuf, usize, String)>,
+    // Approvals / history
+    proposals: Vec<Proposal>,
+    last_proposals_read: Instant,
+    // Updates
+    update_rx: Option<mpsc::Receiver<crate::update::UpdateEvent>>,
+    update_available: Option<String>,
+    update_busy: bool,
 }
 
 impl App {
@@ -318,6 +343,18 @@ impl App {
             activity: Vec::new(),
             last_activity_read: Instant::now() - Duration::from_secs(10),
             tailscale_ip: detect_tailscale_ip(),
+            editor_project: None,
+            expanded_dirs: HashSet::new(),
+            open_files: Vec::new(),
+            active_tab: 0,
+            file_filter: String::new(),
+            text_search: String::new(),
+            text_results: Vec::new(),
+            proposals: Vec::new(),
+            last_proposals_read: Instant::now() - Duration::from_secs(10),
+            update_rx: Some(crate::update::check_in_background()),
+            update_available: None,
+            update_busy: false,
         };
         app.maybe_autostart();
         app.check_tailscale();
@@ -787,6 +824,103 @@ impl App {
         self.activity = lines;
     }
 
+    fn pending_count(&self) -> usize {
+        self.proposals
+            .iter()
+            .filter(|p| p.status == ProposalStatus::Pending)
+            .count()
+    }
+
+    fn refresh_proposals(&mut self) {
+        if self.last_proposals_read.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_proposals_read = Instant::now();
+        self.proposals = load_proposals(&proposals_path(&self.config_path));
+    }
+
+    fn poll_update(&mut self) {
+        let mut event = None;
+        if let Some(rx) = &self.update_rx {
+            if let Ok(ev) = rx.try_recv() {
+                event = Some(ev);
+            }
+        }
+        match event {
+            Some(crate::update::UpdateEvent::Available(version)) => {
+                self.update_available = Some(version);
+                self.update_rx = None;
+            }
+            Some(_) => self.update_rx = None,
+            None => {}
+        }
+    }
+
+    fn open_project(&mut self, root: PathBuf) {
+        self.editor_project = Some(root.clone());
+        self.expanded_dirs.insert(root.clone());
+        self.config
+            .project_last_used
+            .insert(root.display().to_string(), chrono::Utc::now().timestamp());
+        let _ = self.save();
+        self.page = Page::Editor;
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
+        if let Some(i) = self.open_files.iter().position(|f| f.path == path) {
+            self.active_tab = i;
+            return;
+        }
+        match std::fs::read_to_string(&path) {
+            Ok(content) => {
+                self.open_files.push(OpenFile {
+                    saved: content.clone(),
+                    content,
+                    path,
+                });
+                self.active_tab = self.open_files.len() - 1;
+            }
+            Err(e) => {
+                self.message = Some((format!("Cannot open {}: {e}", path.display()), true));
+            }
+        }
+    }
+
+    fn save_active_file(&mut self) {
+        let Some(file) = self.open_files.get(self.active_tab) else {
+            return;
+        };
+        if file.content == file.saved {
+            return;
+        }
+        // The user editing their own file: write directly, but keep a
+        // backup next to the config like approved proposals do.
+        let dir = self
+            .config_path
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_default();
+        let backup_dir = dir.join("backups");
+        let _ = std::fs::create_dir_all(&backup_dir);
+        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%.3f");
+        let name = file
+            .path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".into());
+        let _ = std::fs::copy(&file.path, backup_dir.join(format!("{stamp}-{name}")));
+        match std::fs::write(&file.path, &file.content) {
+            Ok(()) => {
+                let path = file.path.clone();
+                if let Some(f) = self.open_files.get_mut(self.active_tab) {
+                    f.saved = f.content.clone();
+                }
+                self.message = Some((format!("Saved {}", path.display()), false));
+            }
+            Err(e) => self.message = Some((format!("Could not save: {e}"), true)),
+        }
+    }
+
     fn message_line(&self, ui: &mut egui::Ui) {
         if let Some((text, is_error)) = &self.message {
             ui.add_space(4.0);
@@ -848,7 +982,7 @@ impl App {
             ui.label(serif("Your Muse, at home on this PC", 30.0));
             ui.add_space(8.0);
             ui.label(muted_text(
-                "Two steps and your Muse can see the folders you choose, over your private Tailscale network. Read-only.",
+                "Two steps and your Muse can see the folders you choose, over your private Tailscale network. Writes always ask first, unless you allow them.",
             ));
             ui.add_space(28.0);
         });
@@ -1162,7 +1296,7 @@ impl App {
         ui.label(serif("Your Muse, at home on this PC", 28.0));
         ui.add_space(6.0);
         ui.label(muted_text(
-            "The folders it can see, what it has read, and the keys to pause or disconnect it. Read-only.",
+            "The projects it can see, what it has done, and the keys to pause or disconnect it.",
         ));
         ui.add_space(20.0);
 
@@ -1200,7 +1334,7 @@ impl App {
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Folders your Muse can see")
+                    egui::RichText::new("Projects your Muse can see")
                         .size(16.0)
                         .strong()
                         .color(INK),
@@ -1250,7 +1384,7 @@ impl App {
             ui.add_space(8.0);
             if self.activity.is_empty() {
                 ui.label(muted_text(
-                    "Nothing yet. What your Muse reads will appear here.",
+                    "Nothing yet. What your Muse does will appear here.",
                 ));
             } else {
                 for line in self.activity.iter().take(5) {
@@ -1267,81 +1401,8 @@ impl App {
         self.message_line(ui);
     }
 
-    fn folders_page(&mut self, ui: &mut egui::Ui) {
-        ui.label(serif("Folders your Muse can see", 28.0));
-        ui.add_space(6.0);
-        ui.label(muted_text(
-            "Your projects and folders, shared with your Muse. Everything else on this PC stays private.",
-        ));
-        ui.add_space(20.0);
-
-        card(ui, |ui| {
-            let roots: Vec<PathBuf> = self.config.allowed_roots.clone();
-            if roots.is_empty() {
-                ui.label(muted_text("No folders yet. Add your first one below."));
-            }
-            for (i, root) in roots.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
-                    draw_icon(ui.painter(), rect, Icon::Folder, ACCENT);
-                    ui.label(body(&root.display().to_string()));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if quiet_button(ui, "Remove").clicked() {
-                            self.confirm_remove = Some(i);
-                        }
-                    });
-                });
-                if self.confirm_remove == Some(i) {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("Remove this folder from the allowlist?")
-                                .color(AMBER),
-                        );
-                        if secondary_button(ui, "Yes, remove").clicked() {
-                            self.config.remove_root(i);
-                            self.confirm_remove = None;
-                            if self.save() {
-                                self.message = Some(("Folder removed.".into(), false));
-                                self.restart_server();
-                            }
-                        }
-                        if quiet_button(ui, "Cancel").clicked() {
-                            self.confirm_remove = None;
-                        }
-                    });
-                }
-                ui.add_space(8.0);
-            }
-        });
-
-        card(ui, |ui| {
-            card_title(ui, "Add a folder");
-            if primary_button(ui, "Choose folder").clicked() {
-                self.pick_folder();
-            }
-            ui.add_space(14.0);
-            ui.label(muted_text("…or paste a path:"));
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.folder_input)
-                        .hint_text("C:\\Users\\you\\Documents")
-                        .desired_width(420.0),
-                );
-                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if secondary_button(ui, "Add").clicked() || enter {
-                    let input = self.folder_input.clone();
-                    self.add_folder(&input);
-                }
-            });
-        });
-        self.message_line(ui);
-    }
-
     fn activity_page(&mut self, ui: &mut egui::Ui) {
-        ui.label(serif("What your Muse has read", 28.0));
+        ui.label(serif("What your Muse has done", 28.0));
         ui.add_space(6.0);
         ui.label(muted_text(
             "Every access is recorded here. Tokens and file contents are never logged.",
@@ -1366,6 +1427,614 @@ impl App {
                     });
             }
         });
+        self.message_line(ui);
+    }
+
+    fn permission_mode_label(mode: &str) -> &'static str {
+        match mode {
+            "full" => "Full approval (automatic)",
+            "rules" => "Ask, with always-allow rules",
+            _ => "Ask every time",
+        }
+    }
+
+    /// Permission mode picker, global or per project. Full approval is
+    /// loud on purpose: warning text, permanent sidebar indicator and
+    /// the pause button always within reach.
+    fn permission_picker(&mut self, ui: &mut egui::Ui, project: Option<&Path>) {
+        let current = match project {
+            Some(root) => self
+                .config
+                .project_permission_modes
+                .get(&root.display().to_string())
+                .cloned()
+                .unwrap_or_else(|| self.config.permission_mode.clone()),
+            None => self.config.permission_mode.clone(),
+        };
+        ui.horizontal(|ui| {
+            for (mode, label) in [
+                ("ask", "Ask every time"),
+                ("rules", "Always-allow rules"),
+                ("full", "Full approval"),
+            ] {
+                let selected = current == mode;
+                let button =
+                    egui::Button::new(egui::RichText::new(label).size(14.0).color(if selected {
+                        CARD
+                    } else {
+                        INK
+                    }))
+                    .fill(if selected {
+                        if mode == "full" {
+                            RED
+                        } else {
+                            ACCENT
+                        }
+                    } else {
+                        CARD
+                    })
+                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .corner_radius(10.0)
+                    .min_size(egui::vec2(0.0, 38.0));
+                if ui.add(button).clicked() && !selected {
+                    match project {
+                        Some(root) => {
+                            self.config
+                                .project_permission_modes
+                                .insert(root.display().to_string(), mode.to_string());
+                        }
+                        None => self.config.permission_mode = mode.to_string(),
+                    }
+                    if self.save() {
+                        self.message = Some((
+                            format!("Permissions: {}", Self::permission_mode_label(mode)),
+                            false,
+                        ));
+                        self.restart_server();
+                    }
+                }
+            }
+        });
+        ui.add_space(8.0);
+        ui.label(muted_text(match current.as_str() {
+            "full" => "Your Muse writes, edits and deletes automatically, without asking. The allow-list, automatic backups, trash, full audit log and Pause still apply — full approval never jumps the allow-list.",
+            "rules" => "Your Muse asks before each change, unless an always-allow rule below covers that kind of action in that project.",
+            _ => "Your Muse proposes every write, edit and delete; nothing changes until you approve it in Approvals.",
+        }));
+    }
+
+    fn projects_page(&mut self, ui: &mut egui::Ui) {
+        ui.label(serif("Projects", 28.0));
+        ui.add_space(6.0);
+        ui.label(muted_text(
+            "Folders your Muse can see and work in. Everything else on this PC stays private.",
+        ));
+        ui.add_space(20.0);
+
+        let roots: Vec<PathBuf> = self.config.allowed_roots.clone();
+        if roots.is_empty() {
+            card(ui, |ui| {
+                ui.label(muted_text("No projects yet. Add your first one below."));
+            });
+        }
+        for (i, root) in roots.iter().enumerate() {
+            let root_clone = root.clone();
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
+                    draw_icon(ui.painter(), rect, Icon::Folder, ACCENT);
+                    let name = root
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| root.display().to_string());
+                    ui.label(egui::RichText::new(name).size(17.0).strong().color(INK));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if quiet_button(ui, "Remove").clicked() {
+                            self.confirm_remove = Some(i);
+                        }
+                        if primary_button(ui, "Open in editor").clicked() {
+                            self.open_project(root_clone.clone());
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(muted_text(&root.display().to_string()));
+                if let Some(ts) = self
+                    .config
+                    .project_last_used
+                    .get(&root.display().to_string())
+                {
+                    if let Some(dt) = chrono::DateTime::from_timestamp(*ts, 0) {
+                        ui.label(muted_text(&format!(
+                            "Last opened {}",
+                            dt.format("%d/%m/%Y %H:%M")
+                        )));
+                    }
+                }
+                ui.add_space(10.0);
+                ui.label(muted_text("Permissions for this project:"));
+                ui.add_space(6.0);
+                self.permission_picker(ui, Some(root));
+                if self.confirm_remove == Some(i) {
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Remove this project from the allow-list?")
+                                .color(AMBER),
+                        );
+                        if secondary_button(ui, "Yes, remove").clicked() {
+                            self.config.remove_root(i);
+                            self.confirm_remove = None;
+                            if self.save() {
+                                self.message = Some(("Project removed.".into(), false));
+                                self.restart_server();
+                            }
+                        }
+                        if quiet_button(ui, "Cancel").clicked() {
+                            self.confirm_remove = None;
+                        }
+                    });
+                }
+            });
+        }
+
+        card(ui, |ui| {
+            card_title(ui, "Add a project");
+            if primary_button(ui, "Choose folder").clicked() {
+                self.pick_folder();
+            }
+            ui.add_space(14.0);
+            ui.label(muted_text("…or paste a path:"));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut self.folder_input)
+                        .hint_text("C:\\Users\\you\\Documents")
+                        .desired_width(420.0),
+                );
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if secondary_button(ui, "Add").clicked() || enter {
+                    let input = self.folder_input.clone();
+                    self.add_folder(&input);
+                }
+            });
+        });
+        self.message_line(ui);
+    }
+
+    fn editor_tree(&mut self, ui: &mut egui::Ui, dir: &Path, depth: usize) {
+        if depth > 8 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        entries.sort_by_key(|p| {
+            (
+                !p.is_dir(),
+                p.file_name().map(|n| n.to_string_lossy().to_lowercase()),
+            )
+        });
+        for path in entries {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if name == ".git" || name == "target" || name == "node_modules" {
+                continue;
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(depth as f32 * 14.0);
+                if path.is_dir() {
+                    let expanded = self.expanded_dirs.contains(&path);
+                    if quiet_button(ui, if expanded { "▾" } else { "▸" }).clicked() {
+                        if expanded {
+                            self.expanded_dirs.remove(&path);
+                        } else {
+                            self.expanded_dirs.insert(path.clone());
+                        }
+                    }
+                    ui.label(body(&name));
+                } else if ui
+                    .add(
+                        egui::Button::new(egui::RichText::new(&name).size(14.0).color(INK))
+                            .fill(egui::Color32::TRANSPARENT)
+                            .corner_radius(8.0),
+                    )
+                    .clicked()
+                {
+                    self.open_file(path.clone());
+                }
+            });
+            if path.is_dir() && self.expanded_dirs.contains(&path) {
+                self.editor_tree(ui, &path, depth + 1);
+            }
+        }
+    }
+
+    fn editor_page(&mut self, ui: &mut egui::Ui) {
+        // Ctrl+S saves the active tab.
+        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S)) {
+            self.save_active_file();
+        }
+        let roots: Vec<PathBuf> = self.config.allowed_roots.clone();
+        if self.editor_project.is_none() {
+            if let Some(first) = roots.first() {
+                self.editor_project = Some(first.clone());
+                self.expanded_dirs.insert(first.clone());
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.label(serif("Editor", 28.0));
+            ui.add_space(16.0);
+            for root in &roots {
+                let name = root
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| root.display().to_string());
+                let selected = self.editor_project.as_ref() == Some(root);
+                if secondary_button(ui, &name).clicked() && !selected {
+                    self.open_project(root.clone());
+                }
+            }
+        });
+        ui.add_space(12.0);
+        let Some(project) = self.editor_project.clone() else {
+            ui.label(muted_text("Add a project first, in Projects."));
+            return;
+        };
+
+        // Search by name and by text, inside the project.
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.file_filter)
+                    .hint_text("Filter files by name")
+                    .desired_width(220.0),
+            );
+            ui.add(
+                egui::TextEdit::singleline(&mut self.text_search)
+                    .hint_text("Search text in project")
+                    .desired_width(240.0),
+            );
+            if secondary_button(ui, "Search").clicked() && !self.text_search.is_empty() {
+                self.text_results = search_text_local(&project, &self.text_search);
+            }
+        });
+        if !self.text_results.is_empty() {
+            ui.add_space(8.0);
+            let results = self.text_results.clone();
+            egui::ScrollArea::vertical()
+                .id_salt("text_results")
+                .max_height(150.0)
+                .show(ui, |ui| {
+                    for (path, line, text) in &results {
+                        let label = format!(
+                            "{}:{}  {}",
+                            path.strip_prefix(&project).unwrap_or(path).display(),
+                            line,
+                            text
+                        );
+                        if quiet_button(ui, &label).clicked() {
+                            self.open_file(path.clone());
+                        }
+                    }
+                });
+        }
+        ui.add_space(12.0);
+
+        ui.horizontal_top(|ui| {
+            // File tree
+            egui::Frame::new()
+                .fill(CARD)
+                .stroke(egui::Stroke::new(1.0, BORDER))
+                .corner_radius(16.0)
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(250.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("editor_tree")
+                        .max_height(560.0)
+                        .show(ui, |ui| {
+                            if self.file_filter.is_empty() {
+                                self.editor_tree(ui, &project, 0);
+                            } else {
+                                let filter = self.file_filter.to_lowercase();
+                                for path in list_files_local(&project) {
+                                    let rel = path
+                                        .strip_prefix(&project)
+                                        .unwrap_or(&path)
+                                        .display()
+                                        .to_string();
+                                    if rel.to_lowercase().contains(&filter)
+                                        && quiet_button(ui, &rel).clicked()
+                                    {
+                                        self.open_file(path.clone());
+                                    }
+                                }
+                            }
+                        });
+                });
+            ui.add_space(14.0);
+
+            // Tabs + editor
+            ui.vertical(|ui| {
+                ui.set_width((ui.available_width() - 290.0).max(320.0));
+                if self.open_files.is_empty() {
+                    ui.label(muted_text("Open a file from the tree to start editing."));
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        let mut close: Option<usize> = None;
+                        for (i, file) in self.open_files.iter().enumerate() {
+                            let name = file
+                                .path
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default();
+                            let dirty = file.content != file.saved;
+                            let label = if dirty { format!("● {name}") } else { name };
+                            let selected = i == self.active_tab;
+                            let button = egui::Button::new(
+                                egui::RichText::new(label).size(13.5).color(if selected {
+                                    CARD
+                                } else {
+                                    INK
+                                }),
+                            )
+                            .fill(if selected { ACCENT } else { CARD })
+                            .stroke(egui::Stroke::new(1.0, BORDER))
+                            .corner_radius(9.0);
+                            if ui.add(button).clicked() {
+                                self.active_tab = i;
+                            }
+                            if quiet_button(ui, "×").clicked() {
+                                close = Some(i);
+                            }
+                        }
+                        if let Some(i) = close {
+                            self.open_files.remove(i);
+                            if self.active_tab >= self.open_files.len() && self.active_tab > 0 {
+                                self.active_tab -= 1;
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    if let Some(file) = self.open_files.get(self.active_tab) {
+                        ui.horizontal(|ui| {
+                            ui.label(muted_text(&file.path.display().to_string()));
+                            if file.content != file.saved {
+                                ui.label(
+                                    egui::RichText::new("Unsaved changes — Ctrl+S to save")
+                                        .size(13.5)
+                                        .color(AMBER),
+                                );
+                            }
+                        });
+                    }
+                    ui.add_space(6.0);
+                    if let Some(file) = self.open_files.get_mut(self.active_tab) {
+                        let syntax = syntax_for(&file.path);
+                        static THEME: std::sync::LazyLock<egui_code_editor::Color32Theme> =
+                            std::sync::LazyLock::new(|| {
+                                egui_code_editor::ColorTheme::GITHUB_LIGHT.into()
+                            });
+                        egui_code_editor::CodeEditor::default()
+                            .id_source(format!("editor-{}", file.path.display()))
+                            .with_fontsize(13.5)
+                            .with_theme(&THEME)
+                            .with_numlines(true)
+                            .with_rows(32)
+                            .show(ui, &mut file.content, &syntax);
+                    }
+                    ui.add_space(8.0);
+                    if primary_button(ui, "Save (Ctrl+S)").clicked() {
+                        self.save_active_file();
+                    }
+                }
+            });
+        });
+        self.message_line(ui);
+    }
+
+    fn approvals_page(&mut self, ui: &mut egui::Ui) {
+        ui.label(serif("Approvals", 28.0));
+        ui.add_space(6.0);
+        ui.label(muted_text(
+            "Changes your Muse proposes. Nothing is written until you approve it here.",
+        ));
+        ui.add_space(12.0);
+        card(ui, |ui| {
+            card_title(ui, "Permissions");
+            self.permission_picker(ui, None);
+        });
+
+        let pending: Vec<Proposal> = self
+            .proposals
+            .iter()
+            .filter(|p| p.status == ProposalStatus::Pending)
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            card(ui, |ui| {
+                ui.label(muted_text("No pending proposals. When your Muse wants to write, edit or delete, it will ask here first."));
+            });
+        }
+        for proposal in &pending {
+            let proposal = proposal.clone();
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let kind_label = match proposal.kind {
+                        ProposalKind::Write => "Write",
+                        ProposalKind::Edit => "Edit",
+                        ProposalKind::Delete => "Delete",
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("{kind_label} — {}", proposal.summary))
+                            .size(16.0)
+                            .strong()
+                            .color(INK),
+                    );
+                });
+                ui.label(muted_text(&proposal.path.display().to_string()));
+                ui.add_space(10.0);
+                egui::Frame::new()
+                    .fill(BG)
+                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .corner_radius(12.0)
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt(format!("diff-{}", proposal.id))
+                            .max_height(280.0)
+                            .show(ui, |ui| {
+                                for line in proposal.diff.lines() {
+                                    let color = if line.starts_with("+ ") {
+                                        GREEN
+                                    } else if line.starts_with("- ") {
+                                        RED
+                                    } else {
+                                        MUTED
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(line)
+                                            .monospace()
+                                            .size(12.5)
+                                            .color(color),
+                                    );
+                                }
+                            });
+                    });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if primary_button(ui, "Approve").clicked() {
+                        match approve_proposal(&self.config, &self.config_path, &proposal.id) {
+                            Ok(_) => {
+                                self.message =
+                                    Some((format!("Applied: {}", proposal.summary), false));
+                            }
+                            Err(e) => {
+                                self.message = Some((format!("Could not apply: {e:#}"), true));
+                            }
+                        }
+                        self.last_proposals_read = Instant::now() - Duration::from_secs(10);
+                        self.refresh_proposals();
+                    }
+                    if secondary_button(ui, "Deny").clicked() {
+                        match reject_proposal(&self.config, &self.config_path, &proposal.id) {
+                            Ok(_) => {
+                                self.message =
+                                    Some((format!("Denied: {}", proposal.summary), false));
+                            }
+                            Err(e) => {
+                                self.message = Some((format!("Could not deny: {e:#}"), true));
+                            }
+                        }
+                        self.last_proposals_read = Instant::now() - Duration::from_secs(10);
+                        self.refresh_proposals();
+                    }
+                    if quiet_button(ui, "Always allow this").clicked() {
+                        // Rule: this kind of action, in this project.
+                        let kind_str = match proposal.kind {
+                            ProposalKind::Write => "write",
+                            ProposalKind::Edit => "edit",
+                            ProposalKind::Delete => "delete",
+                        };
+                        let root = self
+                            .config
+                            .canonical_roots()
+                            .into_iter()
+                            .find(|r| proposal.path.starts_with(r));
+                        if let Some(root) = root {
+                            let rule = AllowRule {
+                                kind: kind_str.to_string(),
+                                root,
+                            };
+                            if !self.config.always_allow.contains(&rule) {
+                                self.config.always_allow.push(rule);
+                            }
+                            if self.config.permission_mode == "ask" {
+                                self.config.permission_mode = "rules".into();
+                            }
+                            let _ = self.save();
+                            self.restart_server();
+                        }
+                        match approve_proposal(&self.config, &self.config_path, &proposal.id) {
+                            Ok(_) => {
+                                self.message = Some((
+                                    "Applied, and this kind of change will not ask again in this project. Revoke it in Settings.".into(),
+                                    false,
+                                ));
+                            }
+                            Err(e) => {
+                                self.message = Some((format!("Could not apply: {e:#}"), true));
+                            }
+                        }
+                        self.last_proposals_read = Instant::now() - Duration::from_secs(10);
+                        self.refresh_proposals();
+                    }
+                });
+            });
+        }
+
+        // History with undo
+        let history: Vec<Proposal> = self
+            .proposals
+            .iter()
+            .rev()
+            .filter(|p| p.status != ProposalStatus::Pending)
+            .take(30)
+            .cloned()
+            .collect();
+        if !history.is_empty() {
+            ui.add_space(6.0);
+            ui.label(serif("Change history", 22.0));
+            ui.add_space(10.0);
+            card(ui, |ui| {
+                for item in &history {
+                    ui.horizontal(|ui| {
+                        let (label, color) = match item.status {
+                            ProposalStatus::Applied => ("Applied", GREEN),
+                            ProposalStatus::Rejected => ("Denied / undone", MUTED),
+                            ProposalStatus::Failed => ("Failed", RED),
+                            ProposalStatus::Pending => ("Pending", AMBER),
+                        };
+                        ui.label(egui::RichText::new(label).size(13.5).color(color));
+                        ui.label(body(&item.summary));
+                        ui.label(muted_text(&item.path.display().to_string()));
+                        if item.status == ProposalStatus::Applied {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if quiet_button(ui, "Undo").clicked() {
+                                        match undo_proposal(
+                                            &self.config,
+                                            &self.config_path,
+                                            &item.id,
+                                        ) {
+                                            Ok(_) => {
+                                                self.message = Some((
+                                                    format!("Undone: {}", item.summary),
+                                                    false,
+                                                ));
+                                            }
+                                            Err(e) => {
+                                                self.message =
+                                                    Some((format!("Could not undo: {e:#}"), true));
+                                            }
+                                        }
+                                        self.last_proposals_read =
+                                            Instant::now() - Duration::from_secs(10);
+                                        self.refresh_proposals();
+                                    }
+                                },
+                            );
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+            });
+        }
         self.message_line(ui);
     }
 
@@ -1497,9 +2166,47 @@ impl App {
         });
 
         card(ui, |ui| {
+            card_title(ui, "Permissions");
+            self.permission_picker(ui, None);
+            ui.add_space(14.0);
+            ui.label(
+                egui::RichText::new("Always-allow rules")
+                    .size(15.0)
+                    .strong()
+                    .color(INK),
+            );
+            ui.add_space(6.0);
+            if self.config.always_allow.is_empty() {
+                ui.label(muted_text(
+                    "None yet. Use \u{201c}Always allow this\u{201d} on a proposal to add one.",
+                ));
+            } else {
+                let rules = self.config.always_allow.clone();
+                for (i, rule) in rules.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(body(&format!("{} in {}", rule.kind, rule.root.display())));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if quiet_button(ui, "Revoke").clicked() {
+                                self.config.always_allow.remove(i);
+                                let _ = self.save();
+                                self.restart_server();
+                                self.message = Some(("Rule revoked.".into(), false));
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+            ui.add_space(10.0);
+            ui.label(muted_text(
+                "Backups, trash, proposals and the audit log live next to your config, outside the install folder, so updates never touch them.",
+            ));
+        });
+
+        card(ui, |ui| {
             card_title(ui, "About");
             ui.label(muted_text(&format!(
-                "Muse Codex v{} — read-only",
+                "Muse Codex v{}",
                 env!("CARGO_PKG_VERSION")
             )));
             ui.label(muted_text(&format!(
@@ -1543,6 +2250,8 @@ impl eframe::App for App {
         self.poll_tunnel();
         self.poll_tailscale();
         self.refresh_activity();
+        self.refresh_proposals();
+        self.poll_update();
         ui.ctx().request_repaint_after(Duration::from_millis(500));
 
         if self.needs_setup() {
@@ -1580,13 +2289,24 @@ impl eframe::App for App {
                     ui.label(serif("Muse Codex", 19.0));
                 });
                 ui.add_space(26.0);
+                let pending = self.pending_count();
                 for (page, icon, label) in [
-                    (Page::Status, Icon::Home, "Home"),
-                    (Page::Folders, Icon::Folder, "Folders"),
-                    (Page::Activity, Icon::Activity, "Activity"),
-                    (Page::Settings, Icon::Settings, "Settings"),
+                    (Page::Status, Icon::Home, "Home".to_string()),
+                    (Page::Folders, Icon::Folder, "Projects".to_string()),
+                    (Page::Editor, Icon::Activity, "Editor".to_string()),
+                    (
+                        Page::Approvals,
+                        Icon::Check,
+                        if pending > 0 {
+                            format!("Approvals ({pending})")
+                        } else {
+                            "Approvals".to_string()
+                        },
+                    ),
+                    (Page::Activity, Icon::Activity, "Activity".to_string()),
+                    (Page::Settings, Icon::Settings, "Settings".to_string()),
                 ] {
-                    if nav_item(ui, icon, label, self.page == page) {
+                    if nav_item(ui, icon, &label, self.page == page) {
                         self.page = page;
                     }
                     ui.add_space(4.0);
@@ -1612,6 +2332,16 @@ impl eframe::App for App {
                         status_dot(ui, dot);
                         ui.label(muted_text(text));
                     });
+                    ui.add_space(6.0);
+                    let (pdot, ptext) = match self.config.permission_mode.as_str() {
+                        "full" => (RED, "Full approval ON"),
+                        "rules" => (AMBER, "Always-allow rules"),
+                        _ => (GREEN, "Ask every time"),
+                    };
+                    ui.horizontal(|ui| {
+                        status_dot(ui, pdot);
+                        ui.label(muted_text(ptext));
+                    });
                 });
             });
 
@@ -1623,10 +2353,63 @@ impl eframe::App for App {
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.set_max_width(780.0);
+                    ui.set_max_width(if self.page == Page::Editor {
+                        1400.0
+                    } else {
+                        780.0
+                    });
+                    // Update banner: visible, never silent.
+                    if let Some(version) = self.update_available.clone() {
+                        card(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(body(&format!(
+                                    "Muse Codex {version} is available."
+                                )));
+                                if self.update_busy {
+                                    ui.spinner();
+                                    ui.label(muted_text("Downloading… the app will restart."));
+                                } else if primary_button(ui, "Update now").clicked() {
+                                    self.update_busy = true;
+                                    std::thread::spawn(|| {
+                                        let _ = crate::update::download_and_restart();
+                                    });
+                                }
+                                if quiet_button(ui, "Later").clicked() {
+                                    self.update_available = None;
+                                }
+                            });
+                        });
+                    }
+                    // Full-approval warning, always visible while active.
+                    if self.config.permission_mode == "full" {
+                        card(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                status_dot(ui, RED);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Full approval is ON: your Muse changes files automatically, without asking.",
+                                    )
+                                    .size(14.5)
+                                    .strong()
+                                    .color(RED),
+                                );
+                                if secondary_button(ui, "Turn off").clicked() {
+                                    self.config.permission_mode = "ask".into();
+                                    let _ = self.save();
+                                    self.restart_server();
+                                }
+                                let pause_label = if self.paused { "Resume access" } else { "Pause access" };
+                                if secondary_button(ui, pause_label).clicked() {
+                                    self.toggle_pause();
+                                }
+                            });
+                        });
+                    }
                     match self.page {
                         Page::Status => self.status_page(ui),
-                        Page::Folders => self.folders_page(ui),
+                        Page::Folders => self.projects_page(ui),
+                        Page::Editor => self.editor_page(ui),
+                        Page::Approvals => self.approvals_page(ui),
                         Page::Activity => self.activity_page(ui),
                         Page::Settings => self.settings_page(ui),
                     }
@@ -1639,6 +2422,68 @@ impl eframe::App for App {
         // and our Tailscale serve handler is turned off (only ours).
         self.stop_connection_blocking();
         self.stop_server();
+    }
+}
+
+fn list_files_local(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if out.len() > 5000 {
+            break;
+        }
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name == ".git" || name == "target" || name == "node_modules" {
+                    continue;
+                }
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    out.push(path);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn search_text_local(root: &Path, query: &str) -> Vec<(PathBuf, usize, String)> {
+    let needle = query.to_lowercase();
+    let mut results = Vec::new();
+    for path in list_files_local(root) {
+        if results.len() >= 200 {
+            break;
+        }
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if meta.len() > 1024 * 1024 {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for (i, line) in text.lines().enumerate() {
+            if line.to_lowercase().contains(&needle) {
+                results.push((path.clone(), i + 1, line.trim().chars().take(160).collect()));
+                if results.len() >= 200 {
+                    break;
+                }
+            }
+        }
+    }
+    results
+}
+
+fn syntax_for(path: &Path) -> egui_code_editor::Syntax {
+    match path.extension().and_then(|e| e.to_str()).unwrap_or("") {
+        "rs" => egui_code_editor::Syntax::rust(),
+        "py" => egui_code_editor::Syntax::python(),
+        _ => egui_code_editor::Syntax::default(),
     }
 }
 

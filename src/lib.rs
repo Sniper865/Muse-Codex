@@ -5,8 +5,10 @@
 //! done in one local pass — tree walks, text search, batch reads — is a
 //! single request instead of a round trip per file over the tunnel.
 //!
-//! Still intentionally read-only: no write, delete or execute endpoint.
-//! Those arrive with in-window approval (v0.3 writing, v0.4 commands).
+//! Writing happens only through proposals: the Muse proposes, the user
+//! approves or rejects in the window, and only then is anything written
+//! (with a backup first; deletes go to the app trash). No execute
+//! endpoint yet — commands with approval are v0.5.
 //! See `docs/ARCHITECTURE.md`.
 
 use anyhow::{Context, Result};
@@ -49,6 +51,33 @@ pub struct Config {
     pub paused: bool,
     #[serde(default = "default_audit")]
     pub audit_log: PathBuf,
+    /// Last time each project (allowed root) was opened in the editor,
+    /// keyed by path, unix seconds. Display only.
+    #[serde(default)]
+    pub project_last_used: HashMap<String, i64>,
+    /// Permission mode: "ask" (approve every change), "rules" (ask,
+    /// unless an always-allow rule matches) or "full" (automatic, no
+    /// confirmation). Allow-list, backups, trash, audit and pause apply
+    /// in every mode; full approval never jumps the allow-list.
+    #[serde(default = "default_permission_mode")]
+    pub permission_mode: String,
+    #[serde(default)]
+    pub always_allow: Vec<AllowRule>,
+    /// Per-project permission mode override, keyed by project path.
+    #[serde(default)]
+    pub project_permission_modes: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AllowRule {
+    /// "write", "edit", "delete" or "command" (v0.5).
+    pub kind: String,
+    /// Project folder the rule applies to.
+    pub root: PathBuf,
+}
+
+fn default_permission_mode() -> String {
+    "ask".into()
 }
 
 fn default_bind() -> String {
@@ -80,6 +109,10 @@ impl Config {
             max_read_bytes: default_max_read(),
             paused: false,
             audit_log: default_audit(),
+            project_last_used: HashMap::new(),
+            permission_mode: default_permission_mode(),
+            always_allow: Vec::new(),
+            project_permission_modes: HashMap::new(),
         }
     }
 
@@ -108,6 +141,45 @@ impl Config {
         table.insert(
             "audit_log".into(),
             toml::Value::String(self.audit_log.to_string_lossy().into_owned()),
+        );
+        table.insert(
+            "project_last_used".into(),
+            toml::Value::Table(
+                self.project_last_used
+                    .iter()
+                    .map(|(k, v)| (k.clone(), toml::Value::Integer(*v)))
+                    .collect(),
+            ),
+        );
+        table.insert(
+            "permission_mode".into(),
+            toml::Value::String(self.permission_mode.clone()),
+        );
+        table.insert(
+            "always_allow".into(),
+            toml::Value::Array(
+                self.always_allow
+                    .iter()
+                    .map(|r| {
+                        let mut t = toml::Table::new();
+                        t.insert("kind".into(), toml::Value::String(r.kind.clone()));
+                        t.insert(
+                            "root".into(),
+                            toml::Value::String(r.root.to_string_lossy().into_owned()),
+                        );
+                        toml::Value::Table(t)
+                    })
+                    .collect(),
+            ),
+        );
+        table.insert(
+            "project_permission_modes".into(),
+            toml::Value::Table(
+                self.project_permission_modes
+                    .iter()
+                    .map(|(k, v)| (k.clone(), toml::Value::String(v.clone())))
+                    .collect(),
+            ),
         );
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -151,6 +223,37 @@ impl Config {
         self.token.clone()
     }
 
+    /// Effective permission mode for a path: per-project override wins.
+    pub fn permission_mode_for(&self, path: &Path) -> String {
+        for root in self.canonical_roots() {
+            if path.starts_with(&root) {
+                if let Some(mode) = self
+                    .project_permission_modes
+                    .get(&root.display().to_string())
+                {
+                    return mode.clone();
+                }
+            }
+        }
+        self.permission_mode.clone()
+    }
+
+    /// True when this action may apply without asking: full approval,
+    /// or an always-allow rule for this kind inside this project.
+    /// The caller must already have validated the allow-list.
+    pub fn auto_approved(&self, kind: &str, path: &Path) -> bool {
+        match self.permission_mode_for(path).as_str() {
+            "full" => true,
+            "rules" => self.always_allow.iter().any(|r| {
+                r.kind == kind
+                    && std::fs::canonicalize(&r.root)
+                        .map(|root| path.starts_with(root))
+                        .unwrap_or(false)
+            }),
+            _ => false,
+        }
+    }
+
     /// Canonicalized allow-list roots that exist on disk.
     pub fn canonical_roots(&self) -> Vec<PathBuf> {
         self.allowed_roots
@@ -160,13 +263,27 @@ impl Config {
     }
 }
 
-/// Config file that lives next to the executable, so double-clicking the
-/// .exe (or a shortcut to it) always finds/creates the same config.
+/// Config lives in %AppData%\MuseCodex on Windows (outside the install
+/// folder, so Velopack updates never touch config, token, proposals,
+/// backups or trash). Elsewhere it lives next to the executable.
 pub fn default_config_path() -> PathBuf {
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata)
+                .join("MuseCodex")
+                .join("musecodex.toml");
+        }
+    }
     std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(|d| d.join("musecodex.toml")))
         .unwrap_or_else(|| PathBuf::from("musecodex.toml"))
+}
+
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.to_path_buf()))
 }
 
 /// Load the config, creating it with a fresh token and sensible defaults
@@ -176,10 +293,26 @@ pub fn ensure_config(path: &Path) -> Result<(Config, bool)> {
     // musebridge.toml sits next to the executable and the new config does
     // not exist yet, adopt it so token and folders are preserved.
     if !path.exists() {
+        // Candidates, newest name first: config next to the exe (<= v0.3
+        // portable installs), then the pre-rename musebridge.toml both
+        // next to the exe and next to the target. Adopting preserves
+        // token and folders across the move to %AppData% and updates.
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = exe_dir() {
+            candidates.push(dir.join("musecodex.toml"));
+            candidates.push(dir.join("musebridge.toml"));
+        }
         if let Some(dir) = path.parent() {
-            let legacy = dir.join("musebridge.toml");
-            if legacy.exists() && std::fs::rename(&legacy, path).is_err() {
-                let _ = std::fs::copy(&legacy, path);
+            candidates.push(dir.join("musebridge.toml"));
+        }
+        for legacy in candidates {
+            if legacy != path && legacy.exists() {
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::rename(&legacy, path).is_ok() || std::fs::copy(&legacy, path).is_ok() {
+                    break;
+                }
             }
         }
     }
@@ -345,6 +478,7 @@ pub struct AppState {
     pub audit_log: PathBuf,
     pub auth_limiter: Arc<Mutex<AuthLimiter>>,
     pub listing_cache: Arc<Mutex<ListingCache>>,
+    pub config_path: PathBuf,
 }
 
 /// Short-lived cache of directory listings, keyed by directory and
@@ -384,26 +518,30 @@ impl AppState {
             audit_log,
             auth_limiter: Arc::new(Mutex::new(AuthLimiter::default())),
             listing_cache: Arc::new(Mutex::new(ListingCache::default())),
+            config_path: config_path.to_path_buf(),
         }
     }
     pub fn is_paused(&self) -> bool {
         self.config.paused || load_shared_state(&self.state_path).paused
     }
     fn audit(&self, op: &str, path: &str, result: &str) {
-        // Append-only JSONL. Never logs the token or file contents.
-        let entry = serde_json::json!({
-            "ts": chrono::Utc::now().to_rfc3339(),
-            "op": op,
-            "path": path,
-            "result": result,
-        });
-        if let Ok(mut f) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.audit_log)
-        {
-            let _ = writeln!(f, "{entry}");
-        }
+        audit_append(&self.audit_log, op, path, result);
+    }
+}
+
+/// Append-only JSONL audit. Never logs the token or file contents.
+pub fn audit_append(audit_log: &Path, op: &str, path: &str, result: &str) {
+    let entry = serde_json::json!({
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "op": op,
+        "path": path,
+        "result": result,
+    });
+    if let Some(parent) = audit_log.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(audit_log) {
+        let _ = writeln!(f, "{entry}");
     }
 }
 
@@ -521,11 +659,12 @@ async fn status(
     Json(serde_json::json!({
         "name": "musecodex",
         "version": env!("CARGO_PKG_VERSION"),
-        "read_only": true,
+        "read_only": false,
         "paused": state.is_paused(),
         "allowed_roots": state.config.canonical_roots(),
         "max_read_bytes": state.config.max_read_bytes,
-        "capabilities": ["list", "read", "tree", "search", "read_many"],
+        "permission_mode": state.config.permission_mode,
+        "capabilities": ["list", "read", "tree", "search", "read_many", "propose_write", "propose_edit", "propose_delete", "proposals"],
     }))
     .into_response()
 }
@@ -956,6 +1095,595 @@ async fn read_many(
     Json(serde_json::json!({ "results": results })).into_response()
 }
 
+// ---- Write proposals with in-window approval ---------------------------
+// The Muse never writes directly. POST /v1/write|edit|delete only create
+// a proposal (with a diff) in proposals.json next to the config; the
+// window shows it and the user approves or rejects. Approval writes the
+// file after copying the previous version to backups/; an approved
+// delete moves the file to trash/ instead of unlinking it.
+
+pub const MAX_PROPOSAL_BYTES: usize = 1024 * 1024;
+pub const MAX_PENDING_PROPOSALS: usize = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProposalKind {
+    Write,
+    Edit,
+    Delete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProposalStatus {
+    Pending,
+    Applied,
+    Rejected,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Proposal {
+    pub id: String,
+    pub kind: ProposalKind,
+    pub path: PathBuf,
+    /// Full new content for write/edit; None for delete.
+    pub content: Option<String>,
+    pub summary: String,
+    pub diff: String,
+    pub created: String,
+    pub status: ProposalStatus,
+    #[serde(default)]
+    pub decided: Option<String>,
+    #[serde(default)]
+    pub backup: Option<PathBuf>,
+}
+
+pub fn proposals_path(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .map(|d| d.join("proposals.json"))
+        .unwrap_or_else(|| PathBuf::from("proposals.json"))
+}
+
+static PROPOSALS_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn load_proposals(path: &Path) -> Vec<Proposal> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_proposals(path: &Path, proposals: &[Proposal]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(proposals)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Resolve a path that may not exist yet (new file): parent must exist
+/// inside the allow-list, the name must be a plain file name, and an
+/// existing target must not be a symlink escaping the allow-list.
+pub fn resolve_writable(requested: &str, roots: &[PathBuf]) -> Result<PathBuf, PathError> {
+    let path = Path::new(requested);
+    if !path.is_absolute() {
+        return Err(PathError::Relative);
+    }
+    if path.exists() {
+        return resolve_allowed(requested, roots);
+    }
+    let parent = path.parent().ok_or(PathError::Relative)?;
+    let name = path.file_name().ok_or(PathError::Relative)?;
+    let parent = std::fs::canonicalize(parent).map_err(|_| PathError::NotFound)?;
+    if !roots.iter().any(|r| parent.starts_with(r)) {
+        return Err(PathError::OutsideAllowList);
+    }
+    Ok(parent.join(name))
+}
+
+/// Small line diff (LCS) for the approval window. Capped so a huge file
+/// cannot make the diff itself huge.
+pub fn make_diff(old: &str, new: &str) -> String {
+    let old_lines: Vec<&str> = old.lines().collect();
+    let new_lines: Vec<&str> = new.lines().collect();
+    if old_lines.len() > 2000 || new_lines.len() > 2000 {
+        return format!(
+            "(diff too large to show: {} lines -> {} lines)",
+            old_lines.len(),
+            new_lines.len()
+        );
+    }
+    let (n, m) = (old_lines.len(), new_lines.len());
+    let mut dp = vec![vec![0usize; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if old_lines[i] == new_lines[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let mut out = String::new();
+    let (mut i, mut j) = (0, 0);
+    let mut shown = 0usize;
+    while i < n || j < m {
+        if shown >= 400 {
+            out.push_str("... (diff truncated)\n");
+            break;
+        }
+        if i < n && j < m && old_lines[i] == new_lines[j] {
+            // Collapse long unchanged runs.
+            let mut run = 0;
+            while i + run < n && j + run < m && old_lines[i + run] == new_lines[j + run] {
+                run += 1;
+            }
+            if run > 6 {
+                out.push_str(&format!(
+                    "  {}\n  ... {} unchanged lines ...\n  {}\n",
+                    old_lines[i],
+                    run - 2,
+                    old_lines[i + run - 1]
+                ));
+                shown += 3;
+            } else {
+                for k in 0..run {
+                    out.push_str(&format!("  {}\n", old_lines[i + k]));
+                }
+                shown += run;
+            }
+            i += run;
+            j += run;
+        } else if j < m && (i >= n || dp[i][j + 1] >= dp[i + 1][j]) {
+            out.push_str(&format!("+ {}\n", new_lines[j]));
+            j += 1;
+            shown += 1;
+        } else {
+            out.push_str(&format!("- {}\n", old_lines[i]));
+            i += 1;
+            shown += 1;
+        }
+    }
+    if out.is_empty() {
+        out.push_str("(no changes)\n");
+    }
+    out
+}
+
+fn create_proposal(
+    state: &AppState,
+    kind: ProposalKind,
+    path: PathBuf,
+    content: Option<String>,
+    summary: String,
+) -> Result<Proposal, String> {
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let diff = match &content {
+        Some(new) => make_diff(&old, new),
+        None => make_diff(&old, ""),
+    };
+    let proposal = Proposal {
+        id: generate_token()[..16].to_string(),
+        kind,
+        path: path.clone(),
+        content,
+        summary,
+        diff,
+        created: chrono::Utc::now().to_rfc3339(),
+        status: ProposalStatus::Pending,
+        decided: None,
+        backup: None,
+    };
+    let file = proposals_path(&state.config_path);
+    let _lock = PROPOSALS_LOCK.lock().unwrap();
+    let mut all = load_proposals(&file);
+    let pending = all
+        .iter()
+        .filter(|p| p.status == ProposalStatus::Pending)
+        .count();
+    if pending >= MAX_PENDING_PROPOSALS {
+        return Err("too many pending proposals; approve or reject some first".into());
+    }
+    all.push(proposal.clone());
+    // Keep history bounded: last 200 proposals.
+    if all.len() > 200 {
+        let excess = all.len() - 200;
+        all.drain(..excess);
+    }
+    save_proposals(&file, &all).map_err(|e| format!("cannot store proposal: {e:#}"))?;
+    let kind_str = match kind {
+        ProposalKind::Write => "write",
+        ProposalKind::Edit => "edit",
+        ProposalKind::Delete => "delete",
+    };
+    state.audit(
+        &format!("propose_{kind_str}"),
+        &path.display().to_string(),
+        "pending",
+    );
+    // Permission modes: full approval or a matching always-allow rule
+    // applies immediately — still with backup/trash and audit, and the
+    // path was already validated against the allow-list above.
+    drop(_lock);
+    if state.config.auto_approved(kind_str, &path) {
+        match approve_proposal(&state.config, &state.config_path, &proposal.id) {
+            Ok(applied) => {
+                state.audit(
+                    &format!("propose_{kind_str}"),
+                    &path.display().to_string(),
+                    "auto_approved",
+                );
+                return Ok(applied);
+            }
+            Err(e) => return Err(format!("auto-apply failed: {e:#}")),
+        }
+    }
+    Ok(proposal)
+}
+
+#[derive(Deserialize)]
+struct WriteRequest {
+    path: String,
+    content: String,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct EditRequest {
+    path: String,
+    old_text: String,
+    new_text: String,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct DeleteRequest {
+    path: String,
+    #[serde(default)]
+    summary: Option<String>,
+}
+
+fn proposal_response(result: Result<Proposal, String>) -> axum::response::Response {
+    match result {
+        Ok(p) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({
+                "id": p.id,
+                "status": p.status,
+                "path": p.path,
+                "message": if p.status == ProposalStatus::Applied {
+                    "Applied automatically under the user's permission settings (backup/trash and audit kept)."
+                } else {
+                    "Proposal created. It will only be applied if the user approves it in the Muse Codex window."
+                },
+            })),
+        )
+            .into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, &e).into_response(),
+    }
+}
+
+async fn propose_write(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<WriteRequest>,
+) -> impl IntoResponse {
+    if let Some(r) = guard(&state, &headers, peer, "propose_write", &req.path) {
+        return r;
+    }
+    if req.content.len() > MAX_PROPOSAL_BYTES {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "content exceeds 1 MiB").into_response();
+    }
+    let roots = state.config.canonical_roots();
+    let path = match resolve_writable(&req.path, &roots) {
+        Ok(p) => p,
+        Err(e) => {
+            state.audit("propose_write", &req.path, "rejected_path");
+            let status = match e {
+                PathError::Relative => StatusCode::BAD_REQUEST,
+                PathError::NotFound => StatusCode::NOT_FOUND,
+                PathError::OutsideAllowList => StatusCode::FORBIDDEN,
+            };
+            return err(status, "path is not writable inside the allowed folders").into_response();
+        }
+    };
+    if path.is_dir() {
+        return err(StatusCode::BAD_REQUEST, "path is a directory").into_response();
+    }
+    let summary = req
+        .summary
+        .unwrap_or_else(|| format!("Write {}", path.display()));
+    proposal_response(create_proposal(
+        &state,
+        ProposalKind::Write,
+        path,
+        Some(req.content),
+        summary,
+    ))
+}
+
+async fn propose_edit(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<EditRequest>,
+) -> impl IntoResponse {
+    if let Some(r) = guard(&state, &headers, peer, "propose_edit", &req.path) {
+        return r;
+    }
+    if req.old_text.is_empty() || req.new_text.len() > MAX_PROPOSAL_BYTES {
+        return err(StatusCode::BAD_REQUEST, "old_text must not be empty").into_response();
+    }
+    let file = match resolve_or_error(&state, "propose_edit", &req.path) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let current = match std::fs::read_to_string(&file) {
+        Ok(c) => c,
+        Err(_) => {
+            return err(StatusCode::UNSUPPORTED_MEDIA_TYPE, "file is not UTF-8 text")
+                .into_response()
+        }
+    };
+    let occurrences = current.matches(&req.old_text).count();
+    if occurrences != 1 {
+        return err(
+            StatusCode::CONFLICT,
+            &format!("old_text occurs {occurrences} times; it must occur exactly once"),
+        )
+        .into_response();
+    }
+    let content = current.replacen(&req.old_text, &req.new_text, 1);
+    if content.len() > MAX_PROPOSAL_BYTES {
+        return err(StatusCode::PAYLOAD_TOO_LARGE, "result exceeds 1 MiB").into_response();
+    }
+    let summary = req
+        .summary
+        .unwrap_or_else(|| format!("Edit {}", file.display()));
+    proposal_response(create_proposal(
+        &state,
+        ProposalKind::Edit,
+        file,
+        Some(content),
+        summary,
+    ))
+}
+
+async fn propose_delete(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<DeleteRequest>,
+) -> impl IntoResponse {
+    if let Some(r) = guard(&state, &headers, peer, "propose_delete", &req.path) {
+        return r;
+    }
+    let file = match resolve_or_error(&state, "propose_delete", &req.path) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if !file.is_file() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "only files can be proposed for deletion",
+        )
+        .into_response();
+    }
+    let summary = req
+        .summary
+        .unwrap_or_else(|| format!("Delete {}", file.display()));
+    proposal_response(create_proposal(
+        &state,
+        ProposalKind::Delete,
+        file,
+        None,
+        summary,
+    ))
+}
+
+async fn list_proposals(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Some(r) = check_auth(&state, &headers, peer, "proposals", "") {
+        return r;
+    }
+    let all = load_proposals(&proposals_path(&state.config_path));
+    let items: Vec<serde_json::Value> = all
+        .iter()
+        .rev()
+        .take(50)
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id, "kind": p.kind, "path": p.path,
+                "summary": p.summary, "status": p.status,
+                "created": p.created, "decided": p.decided,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "proposals": items })).into_response()
+}
+
+/// Approve a pending proposal from the window: backup first, then write;
+/// deletes move to the app trash. Re-validates the path at apply time.
+pub fn approve_proposal(config: &Config, config_path: &Path, id: &str) -> Result<Proposal> {
+    let file = proposals_path(config_path);
+    let _lock = PROPOSALS_LOCK.lock().unwrap();
+    let mut all = load_proposals(&file);
+    let idx = all
+        .iter()
+        .position(|p| p.id == id && p.status == ProposalStatus::Pending)
+        .context("proposal not found or already decided")?;
+    let proposal = all[idx].clone();
+    let roots = config.canonical_roots();
+    let target = resolve_writable(&proposal.path.display().to_string(), &roots)
+        .map_err(|_| anyhow::anyhow!("path is no longer inside the allowed folders"))?;
+    let dir = config_path
+        .parent()
+        .map(|d| d.to_path_buf())
+        .unwrap_or_default();
+    let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%.3f").to_string();
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "file".into());
+    let mut backup = None;
+    let result: Result<()> = (|| {
+        match proposal.kind {
+            ProposalKind::Write | ProposalKind::Edit => {
+                if target.exists() {
+                    let backup_dir = dir.join("backups");
+                    std::fs::create_dir_all(&backup_dir)?;
+                    let dest = backup_dir.join(format!("{stamp}-{name}"));
+                    std::fs::copy(&target, &dest)?;
+                    backup = Some(dest);
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                let tmp = target.with_extension("musecodex-tmp");
+                std::fs::write(&tmp, proposal.content.as_deref().unwrap_or(""))?;
+                std::fs::rename(&tmp, &target)?;
+            }
+            ProposalKind::Delete => {
+                let trash_dir = dir.join("trash");
+                std::fs::create_dir_all(&trash_dir)?;
+                let dest = trash_dir.join(format!("{stamp}-{name}"));
+                if std::fs::rename(&target, &dest).is_err() {
+                    std::fs::copy(&target, &dest)?;
+                    std::fs::remove_file(&target)?;
+                }
+                backup = Some(dest);
+            }
+        }
+        Ok(())
+    })();
+    let audit = audit_path(config, config_path);
+    match result {
+        Ok(()) => {
+            all[idx].status = ProposalStatus::Applied;
+            all[idx].backup = backup;
+            all[idx].decided = Some(chrono::Utc::now().to_rfc3339());
+            save_proposals(&file, &all)?;
+            audit_append(
+                &audit,
+                "proposal_approved",
+                &target.display().to_string(),
+                "applied",
+            );
+            Ok(all[idx].clone())
+        }
+        Err(e) => {
+            all[idx].status = ProposalStatus::Failed;
+            all[idx].decided = Some(chrono::Utc::now().to_rfc3339());
+            let _ = save_proposals(&file, &all);
+            audit_append(
+                &audit,
+                "proposal_approved",
+                &target.display().to_string(),
+                "failed",
+            );
+            Err(e)
+        }
+    }
+}
+
+/// Undo an applied proposal from its backup (write/edit) or trash
+/// (delete). The current file, if any, is itself backed up first.
+pub fn undo_proposal(config: &Config, config_path: &Path, id: &str) -> Result<Proposal> {
+    let file = proposals_path(config_path);
+    let _lock = PROPOSALS_LOCK.lock().unwrap();
+    let mut all = load_proposals(&file);
+    let idx = all
+        .iter()
+        .position(|p| p.id == id && p.status == ProposalStatus::Applied)
+        .context("proposal not found or not applied")?;
+    let proposal = all[idx].clone();
+    let roots = config.canonical_roots();
+    let target = resolve_writable(&proposal.path.display().to_string(), &roots)
+        .map_err(|_| anyhow::anyhow!("path is no longer inside the allowed folders"))?;
+    match (&proposal.backup, proposal.kind) {
+        (Some(backup), _) if backup.exists() => {
+            if target.exists() && proposal.kind != ProposalKind::Delete {
+                let dir = config_path
+                    .parent()
+                    .map(|d| d.to_path_buf())
+                    .unwrap_or_default();
+                let backup_dir = dir.join("backups");
+                std::fs::create_dir_all(&backup_dir)?;
+                let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%.3f").to_string();
+                let name = target
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "file".into());
+                std::fs::copy(&target, backup_dir.join(format!("{stamp}-pre-undo-{name}")))?;
+            }
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::copy(backup, &target)?;
+        }
+        (None, ProposalKind::Write) => {
+            // File was created by the proposal; undo removes it to trash.
+            let dir = config_path
+                .parent()
+                .map(|d| d.to_path_buf())
+                .unwrap_or_default();
+            let trash_dir = dir.join("trash");
+            std::fs::create_dir_all(&trash_dir)?;
+            let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%.3f").to_string();
+            let name = target
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "file".into());
+            let dest = trash_dir.join(format!("{stamp}-undo-{name}"));
+            if target.exists() && std::fs::rename(&target, &dest).is_err() {
+                std::fs::copy(&target, &dest)?;
+                std::fs::remove_file(&target)?;
+            }
+        }
+        _ => anyhow::bail!("no backup available to undo this change"),
+    }
+    all[idx].status = ProposalStatus::Rejected;
+    all[idx].decided = Some(chrono::Utc::now().to_rfc3339());
+    save_proposals(&file, &all)?;
+    audit_append(
+        &audit_path(config, config_path),
+        "proposal_undone",
+        &target.display().to_string(),
+        "undone",
+    );
+    Ok(all[idx].clone())
+}
+
+pub fn reject_proposal(config: &Config, config_path: &Path, id: &str) -> Result<Proposal> {
+    let file = proposals_path(config_path);
+    let _lock = PROPOSALS_LOCK.lock().unwrap();
+    let mut all = load_proposals(&file);
+    let idx = all
+        .iter()
+        .position(|p| p.id == id && p.status == ProposalStatus::Pending)
+        .context("proposal not found or already decided")?;
+    all[idx].status = ProposalStatus::Rejected;
+    all[idx].decided = Some(chrono::Utc::now().to_rfc3339());
+    save_proposals(&file, &all)?;
+    audit_append(
+        &audit_path(config, config_path),
+        "proposal_rejected",
+        &all[idx].path.display().to_string(),
+        "rejected",
+    );
+    Ok(all[idx].clone())
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -965,6 +1693,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/tree", get(tree))
         .route("/v1/search", get(search))
         .route("/v1/read-many", post(read_many))
+        .route("/v1/write", post(propose_write))
+        .route("/v1/edit", post(propose_edit))
+        .route("/v1/delete", post(propose_delete))
+        .route("/v1/proposals", get(list_proposals))
         .with_state(state)
 }
 
