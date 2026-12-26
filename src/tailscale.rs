@@ -24,7 +24,7 @@
 //! can never sit in "Connecting…" permanently: it lands in a clear
 //! state with a next step instead.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -411,6 +411,36 @@ pub struct ServeOn {
     pub https_port: u16,
 }
 
+/// The bridge itself must answer on loopback before we claim
+/// Connected: serve proxying to a dead 127.0.0.1 port is exactly
+/// the 502 Dani hit while the UI said Conectado. Retries briefly
+/// because the server thread may still be starting.
+pub fn bridge_answers(local_port: u16) -> bool {
+    for attempt in 0..10 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], local_port));
+        let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        else {
+            continue;
+        };
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        if stream
+            .write_all(b"GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+            .is_err()
+        {
+            continue;
+        }
+        let mut buf = String::new();
+        let read_ok = stream.read_to_string(&mut buf).is_ok();
+        if read_ok && (buf.starts_with("HTTP/1.1 200") || buf.starts_with("HTTP/1.0 200")) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Turn on `tailscale serve` for the bridge. Returns the https MagicDNS
 /// address. Errors are full sentences with the next step.
 pub fn enable_serve(local_port: u16) -> Result<ServeOn, String> {
@@ -469,13 +499,19 @@ pub fn enable_serve(local_port: u16) -> Result<ServeOn, String> {
         }
     };
 
-    // Already serving this bridge (e.g. left on from last time): adopt.
+    // Already serving this bridge (e.g. left on from last time):
+    // adopt only if the bridge really answers on loopback.
     if let Some(Some(proxy)) = serve_handler_proxy(&status.stdout, https_port) {
         if is_our_proxy(&proxy, local_port) {
-            return Ok(ServeOn {
-                url: serve_url(&dns_name, https_port),
-                https_port,
-            });
+            if bridge_answers(local_port) {
+                return Ok(ServeOn {
+                    url: serve_url(&dns_name, https_port),
+                    https_port,
+                });
+            }
+            return Err(format!(
+                "El puente no responde en 127.0.0.1:{local_port}, así que la dirección privada daría error. Cierra Muse Codex, ábrelo otra vez y pulsa Reintentar; si sigue, comprueba que ningún otro programa usa el puerto {local_port}."
+            ));
         }
     }
 
@@ -507,10 +543,18 @@ pub fn enable_serve(local_port: u16) -> Result<ServeOn, String> {
         Duration::from_secs(10),
     )?;
     match serve_handler_proxy(&verify.stdout, https_port) {
-        Some(Some(proxy)) if is_our_proxy(&proxy, local_port) => Ok(ServeOn {
-            url: serve_url(&dns_name, https_port),
-            https_port,
-        }),
+        Some(Some(proxy)) if is_our_proxy(&proxy, local_port) => {
+            if bridge_answers(local_port) {
+                Ok(ServeOn {
+                    url: serve_url(&dns_name, https_port),
+                    https_port,
+                })
+            } else {
+                Err(format!(
+                    "Tailscale activó la dirección privada, pero el puente no responde en 127.0.0.1:{local_port}. Pulsa Reintentar; si sigue, cierra y abre Muse Codex."
+                ))
+            }
+        }
         _ => Err(
             "Tailscale reported success but the private https address is not serving this bridge. Press Connect again; if it keeps happening, check \"tailscale serve status\"."
                 .into(),
@@ -601,6 +645,26 @@ mod tests {
         assert_eq!(choose_https_port(fg, 8765), Some(Some(8443)));
         // Unparseable: refuse to touch anything.
         assert_eq!(choose_https_port("garbage", 8765), None);
+    }
+
+    #[test]
+    fn bridge_health_check_needs_a_real_answer() {
+        // Nothing listening: never claim Connected.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        assert!(!bridge_answers(port));
+        // A tiny HTTP responder: Connected is earned.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 256];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok");
+            }
+        });
+        assert!(bridge_answers(port));
     }
 
     #[test]

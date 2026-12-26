@@ -40,8 +40,10 @@ pub const DEFAULT_MAX_READ_BYTES: u64 = 1024 * 1024; // 1 MiB
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
-    /// Address to listen on. Keep 127.0.0.1 for local testing; for Tailscale
-    /// use this machine's 100.x tailnet address. Never 0.0.0.0.
+    /// Address to listen on. Always 127.0.0.1: `tailscale serve`
+    /// proxies the private https name to localhost, so binding the
+    /// 100.x tailnet address leaves serve pointing at nothing (502).
+    /// A saved non-loopback bind is migrated back on load.
     #[serde(default = "default_bind")]
     pub bind: String,
     /// Bearer token required on every endpoint except GET /health.
@@ -132,10 +134,11 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read config {}", path.display()))?;
-        let cfg: Config = toml::from_str(&text).context("invalid config TOML")?;
+        let mut cfg: Config = toml::from_str(&text).context("invalid config TOML")?;
         if cfg.token.trim().len() < 16 {
             anyhow::bail!("token in config is too short (minimum 16 characters)");
         }
+        cfg.normalize();
         Ok(cfg)
     }
 
@@ -166,6 +169,20 @@ impl Config {
         self.has_connected_once.unwrap_or(true)
     }
 
+    /// Repair values older versions could save that break the app:
+    /// a non-loopback bind (serve proxies to 127.0.0.1, so a 100.x
+    /// bind answers 502 while the UI said Connected) and unknown
+    /// permission modes. A saved valid mode ("full" included) is
+    /// kept exactly as it was: updates never reset permissions.
+    pub fn normalize(&mut self) {
+        self.bind = normalize_bind(&self.bind);
+        if !matches!(self.permission_mode.as_str(), "ask" | "rules" | "full") {
+            self.permission_mode = default_permission_mode();
+        }
+        self.project_permission_modes
+            .retain(|_, mode| matches!(mode.as_str(), "ask" | "rules" | "full"));
+    }
+
     /// Auto-connect on open: setting on, user did not disconnect by
     /// hand, first manual connection already done, folders chosen.
     pub fn should_auto_connect(&self) -> bool {
@@ -181,7 +198,10 @@ impl Config {
             .ok()
             .and_then(|t| t.parse::<toml::Table>().ok())
             .unwrap_or_default();
-        table.insert("bind".into(), toml::Value::String(self.bind.clone()));
+        table.insert(
+            "bind".into(),
+            toml::Value::String(normalize_bind(&self.bind)),
+        );
         table.insert("token".into(), toml::Value::String(self.token.clone()));
         table.insert(
             "allowed_roots".into(),
@@ -291,10 +311,11 @@ impl Config {
         }
     }
 
+    /// Only the port is configurable; the host is always loopback.
     pub fn set_bind(&mut self, input: &str) -> Result<SocketAddr> {
         let addr = validate_bind(input)?;
-        self.bind = addr.to_string();
-        Ok(addr)
+        self.bind = format!("127.0.0.1:{}", addr.port());
+        Ok(self.bind.parse().expect("loopback bind parses"))
     }
 
     pub fn regenerate_token(&mut self) -> String {
@@ -396,7 +417,11 @@ pub fn ensure_config(path: &Path) -> Result<(Config, bool)> {
         }
     }
     if path.exists() {
-        Ok((Config::load(path)?, false))
+        let cfg = Config::load(path)?;
+        // Persist the migration (e.g. 100.x bind -> 127.0.0.1) so
+        // the file on disk matches what is actually listening.
+        let _ = cfg.save(path);
+        Ok((cfg, false))
     } else {
         let cfg = Config::new_default();
         cfg.save(path)?;
@@ -421,6 +446,15 @@ pub fn validate_folder(input: &str) -> Result<PathBuf> {
         anyhow::bail!("not a folder: {cleaned}");
     }
     Ok(canonical)
+}
+
+/// Force a saved bind back to loopback, keeping its port. Anything
+/// unparseable or port 0 falls back to the default.
+pub fn normalize_bind(bind: &str) -> String {
+    match bind.trim().parse::<SocketAddr>() {
+        Ok(addr) if addr.port() != 0 => format!("127.0.0.1:{}", addr.port()),
+        _ => DEFAULT_BIND.to_string(),
+    }
 }
 
 /// Validate a bind address typed in the UI ("IP:port").
@@ -2414,7 +2448,7 @@ pub async fn serve_with_shutdown<F>(config: Config, config_path: &Path, shutdown
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
-    let bind = config.bind.clone();
+    let bind = normalize_bind(&config.bind);
     validate_bind(&bind)?;
     let roots = config.canonical_roots();
     if roots.is_empty() {
@@ -2510,7 +2544,10 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("keep-me"));
         let loaded = Config::load(&path).unwrap();
-        assert_eq!(loaded.bind, "100.64.1.2:9000");
+        assert_eq!(
+            loaded.bind, "127.0.0.1:9000",
+            "100.x bind migrates to loopback, port kept"
+        );
         assert_eq!(loaded.allowed_roots.len(), 1);
         assert_eq!(
             loaded.allowed_roots[0],
@@ -2583,6 +2620,43 @@ mod tests {
         assert!(cache.get(&dir, t0).is_some());
         // Directory changed (file created/renamed): stale entry refused.
         assert!(cache.get(&dir, t1).is_none());
+    }
+
+    #[test]
+    fn bind_migration_and_permission_mode_survive_reload() {
+        // Dani's v0.6.1 config: bind saved on the Tailscale IP and
+        // full approval on. Loading must fix the bind and keep full.
+        let dir = temp_dir("migrate-bind");
+        let path = dir.join("musecodex.toml");
+        let mut cfg = Config::new_default();
+        cfg.bind = "100.114.23.115:8765".into();
+        cfg.permission_mode = "full".into();
+        // Write raw, bypassing save()'s own normalization, like the
+        // old version did.
+        std::fs::write(
+            &path,
+            format!(
+                "bind = \"{}\"\ntoken = \"{}\"\npermission_mode = \"full\"\n",
+                cfg.bind, cfg.token
+            ),
+        )
+        .unwrap();
+        let (loaded, created) = ensure_config(&path).unwrap();
+        assert!(!created);
+        assert_eq!(loaded.bind, "127.0.0.1:8765");
+        assert_eq!(
+            loaded.permission_mode, "full",
+            "update must not reset permissions"
+        );
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            on_disk.contains("127.0.0.1:8765"),
+            "migration persisted: {on_disk}"
+        );
+        assert!(on_disk.contains("full"));
+        assert_eq!(normalize_bind("0.0.0.0:9000"), "127.0.0.1:9000");
+        assert_eq!(normalize_bind("garbage"), DEFAULT_BIND);
+        assert_eq!(normalize_bind("127.0.0.1:0"), DEFAULT_BIND);
     }
 
     #[test]

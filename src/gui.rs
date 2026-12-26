@@ -12,9 +12,9 @@ use eframe::egui;
 use egui_phosphor::regular as ph;
 use musecodex::{
     add_user_message, approve_proposal, audit_path, chats_path, create_chat, delete_chat,
-    is_unspecified_bind, load_chats, load_proposals, load_shared_state, proposals_path,
-    reject_proposal, save_shared_state, state_path_for, undo_proposal, validate_bind, AllowRule,
-    Chat, ChatRole, Config, OrderStatus, Proposal, ProposalKind, ProposalStatus, SharedState,
+    load_chats, load_proposals, load_shared_state, proposals_path, reject_proposal,
+    save_shared_state, state_path_for, undo_proposal, AllowRule, Chat, ChatRole, Config,
+    OrderStatus, Proposal, ProposalKind, ProposalStatus, SharedState,
 };
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
@@ -221,6 +221,30 @@ fn truncate_label(text: &str, max: usize) -> String {
     }
 }
 
+/// Truncate by measured pixels so a sidebar title never runs under
+/// the trash button or past the edge (Dani's "Prueba ·1" was cut).
+fn fit_label(ui: &egui::Ui, text: &str, max_width: f32) -> String {
+    let font = egui::FontId::proportional(13.0);
+    let measure = |t: &str| {
+        ui.painter()
+            .layout_no_wrap(t.to_string(), font.clone(), pal().ink)
+            .size()
+            .x
+    };
+    if measure(text) <= max_width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let candidate = format!("{out}{ch}…");
+        if measure(&candidate) > max_width {
+            break;
+        }
+        out.push(ch);
+    }
+    format!("{}…", out.trim_end())
+}
+
 /// Phosphor icon glyph as rich text (egui-phosphor registers the font
 /// as a Proportional fallback in install_fonts).
 fn icon(glyph: &str, size: f32, color: egui::Color32) -> egui::RichText {
@@ -326,7 +350,6 @@ pub struct App {
     paused: bool,
     message: Option<(String, bool)>, // (text, is_error)
     folder_input: String,
-    bind_input: String,
     confirm_remove: Option<usize>,
     confirm_token: bool,
     show_token: bool,
@@ -383,7 +406,6 @@ pub struct App {
 impl App {
     fn new(config: Config, config_path: PathBuf, first_run: bool, minimized: bool) -> Self {
         let paused = config.paused || load_shared_state(&state_path_for(&config_path)).paused;
-        let bind_input = config.bind.clone();
         let (ts_tx, ts_events) = mpsc::channel::<TsEvent>();
         let mut app = Self {
             config,
@@ -395,7 +417,6 @@ impl App {
             paused,
             message: None,
             folder_input: String::new(),
-            bind_input,
             confirm_remove: None,
             confirm_token: false,
             // The token is never on screen by default. It was exposed in
@@ -640,8 +661,7 @@ impl App {
         let port = self.local_port();
         let local_bind = format!("127.0.0.1:{port}");
         if self.config.bind != local_bind {
-            self.config.bind = local_bind.clone();
-            self.bind_input = local_bind;
+            self.config.bind = local_bind;
             if !self.save() {
                 return None;
             }
@@ -1938,6 +1958,8 @@ impl App {
                     egui::ScrollArea::vertical()
                         .id_salt("chat_messages")
                         .max_height(history_height)
+                        .min_scrolled_height(history_height)
+                        .auto_shrink([false, false])
                         .stick_to_bottom(true)
                         .show(ui, |ui| {
                             ui.set_width(width - 8.0);
@@ -1954,7 +1976,10 @@ impl App {
                                                     .inner_margin(egui::Margin::same(12))
                                                     .show(ui, |ui| {
                                                         ui.set_max_width(width * 0.72);
-                                                        ui.label(body(&message.text));
+                                                        ui.add(
+                                                            egui::Label::new(body(&message.text))
+                                                                .wrap(),
+                                                        );
                                                     });
                                             },
                                         );
@@ -1982,7 +2007,7 @@ impl App {
                                                 egui::Sense::hover(),
                                             );
                                             draw_mark(ui.painter(), rect.center(), 8.0);
-                                            ui.label(body(&message.text));
+                                            ui.add(egui::Label::new(body(&message.text)).wrap());
                                         });
                                     }
                                 }
@@ -2835,49 +2860,19 @@ impl App {
         card(ui, |ui| {
             card_title(ui, "Dirección de conexión");
             ui.label(muted_text(
-                "127.0.0.1 is this PC only — that is correct: Connect your Muse publishes it privately as https://this-pc.your-tailnet.ts.net through Tailscale serve. You do not need the 100.x address, and a Muse cannot use its saved token over a plain IP address.",
+                "El puente escucha solo en este PC (127.0.0.1) y Tailscale lo publica en tu red privada como https://este-pc.tu-red.ts.net. No hay nada que configurar aquí: poner la IP 100.x de Tailscale como escucha rompía la conexión, así que ya no se puede tocar.",
             ));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                status_dot(ui, pal().green);
+                ui.label(body(&format!("Escuchando en {}", self.config.bind)));
+            });
             if let Some(ip) = self.tailscale_ip.clone() {
-                ui.add_space(10.0);
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     status_dot(ui, pal().green);
-                    ui.label(body(&format!("Tailscale detectado: {ip}")));
-                    if secondary_button(ui, "Usar esta dirección").clicked() {
-                        self.bind_input = format!("{ip}:8765");
-                    }
+                    ui.label(muted_text(&format!("Tailscale detectado en este PC: {ip}")));
                 });
-            }
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.bind_input)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(220.0),
-                );
-                if secondary_button(ui, "Guardar dirección").clicked() {
-                    match validate_bind(&self.bind_input) {
-                        Ok(addr) => {
-                            self.config.bind = addr.to_string();
-                            if self.save() {
-                                self.message = Some((
-                                    format!("Dirección de escucha puesta en {addr}."),
-                                    false,
-                                ));
-                                self.restart_server();
-                            }
-                        }
-                        Err(e) => self.message = Some((format!("{e:#}"), true)),
-                    }
-                }
-            });
-            if is_unspecified_bind(&self.bind_input) {
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new(
-                        "0.0.0.0 exposes the bridge to your whole local network. Keep 127.0.0.1 and connect through Tailscale instead.",
-                    )
-                    .color(pal().red),
-                );
             }
         });
 
@@ -3231,7 +3226,8 @@ impl eframe::App for App {
                                 title
                             };
                             ui.horizontal(|ui| {
-                                let width = ui.available_width() - 28.0;
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let width = (ui.available_width() - 32.0).max(40.0);
                                 let (rect, response) = ui.allocate_exact_size(
                                     egui::vec2(width, 30.0),
                                     egui::Sense::click(),
@@ -3242,6 +3238,7 @@ impl eframe::App for App {
                                 } else if response.hovered() {
                                     painter.rect_filled(rect, 8.0, pal().hover);
                                 }
+                                let label = fit_label(ui, &label, width - 20.0);
                                 painter.text(
                                     egui::pos2(rect.left() + 10.0, rect.center().y),
                                     egui::Align2::LEFT_CENTER,
@@ -3253,7 +3250,19 @@ impl eframe::App for App {
                                     self.active_chat = Some(id.clone());
                                     self.page = Page::Chat;
                                 }
-                                if quiet_button(ui, ph::TRASH).clicked() {
+                                if ui
+                                    .add_sized(
+                                        [28.0, 30.0],
+                                        egui::Button::new(
+                                            egui::RichText::new(ph::TRASH)
+                                                .size(13.5)
+                                                .color(pal().muted),
+                                        )
+                                        .fill(egui::Color32::TRANSPARENT)
+                                        .corner_radius(8.0),
+                                    )
+                                    .clicked()
+                                {
                                     self.confirm_delete_chat = Some(id.clone());
                                 }
                             });
