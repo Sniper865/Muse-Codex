@@ -17,7 +17,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      # Shared cache seeded from main: tag builds restore it instead of
+      # compiling cold. Only main saves, so PR/tag caches cannot evict it.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: musecodex-windows
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test

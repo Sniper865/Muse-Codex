@@ -17,9 +17,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      # Restore the cache CI seeded on main (shared-key). Tag runs never
+      # save: caches saved under a tag ref are invisible to the next tag.
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: musecodex-windows
+          save-if: "false"
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
@@ -31,10 +34,9 @@ jobs:
           $v = "${{ github.ref_name }}".TrimStart("v")
           "version=$v" >> $env:GITHUB_OUTPUT
 
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
-      - run: cargo build --release
+      # fmt/clippy/test already ran in CI on main for this commit; the
+      # release job only builds and packs, which keeps it fast.
+      - run: cargo build --release --locked
 
       - name: Stage publish folder
         shell: pwsh
