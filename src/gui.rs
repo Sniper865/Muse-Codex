@@ -209,6 +209,46 @@ fn side_row(ui: &mut egui::Ui, glyph: &str, label: &str, selected: bool) -> bool
     response.clicked()
 }
 
+/// One Recientes row: title + trash, both inside the sidebar.
+/// Reserves room for the ScrollArea scrollbar (14 px) so nothing
+/// overflows the right edge (Dani's v0.6.2 screenshot: trash cut).
+/// Returns (row clicked, trash clicked, right edge of the trash).
+fn recent_row(ui: &mut egui::Ui, label: &str, selected: bool) -> (bool, bool, f32) {
+    let mut clicked = false;
+    let mut trash_clicked = false;
+    let mut right_edge = ui.max_rect().right();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let width = (ui.available_width() - 14.0 - 32.0).max(40.0);
+        let (rect, response) =
+            ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
+        let painter = ui.painter();
+        if selected {
+            painter.rect_filled(rect, 8.0, pal().selected);
+        } else if response.hovered() {
+            painter.rect_filled(rect, 8.0, pal().hover);
+        }
+        let label = fit_label(ui, label, width - 20.0);
+        painter.text(
+            egui::pos2(rect.left() + 10.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            &label,
+            egui::FontId::proportional(13.0),
+            if selected { pal().ink } else { pal().muted },
+        );
+        clicked = response.clicked();
+        let trash = ui.add_sized(
+            [28.0, 30.0],
+            egui::Button::new(egui::RichText::new(ph::TRASH).size(13.5).color(pal().muted))
+                .fill(egui::Color32::TRANSPARENT)
+                .corner_radius(8.0),
+        );
+        trash_clicked = trash.clicked();
+        right_edge = trash.rect.right();
+    });
+    (clicked, trash_clicked, right_edge)
+}
+
 fn truncate_label(text: &str, max: usize) -> String {
     let clean = text.trim().replace('\n', " ");
     if clean.chars().count() <= max {
@@ -385,6 +425,7 @@ pub struct App {
     chats: Vec<Chat>,
     active_chat: Option<String>,
     chat_input: String,
+    composer_focused: bool,
     last_chats_read: Instant,
     confirm_delete_chat: Option<String>,
     chat_search: String,
@@ -449,6 +490,7 @@ impl App {
             chats: Vec::new(),
             active_chat: None,
             chat_input: String::new(),
+            composer_focused: false,
             last_chats_read: Instant::now() - Duration::from_secs(10),
             confirm_delete_chat: None,
             chat_search: String::new(),
@@ -1884,6 +1926,21 @@ impl App {
             .corner_radius(18.0)
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
+                // Enter sends, Ctrl+Enter inserts a line break
+                // (Dani's ask). Consume the key before the TextEdit
+                // sees it, or multiline would swallow it as newline.
+                let mut send_shortcut = false;
+                if self.composer_focused {
+                    let ctrl_enter =
+                        ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter));
+                    if ctrl_enter {
+                        self.chat_input.push('\n');
+                    } else if ui
+                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                    {
+                        send_shortcut = true;
+                    }
+                }
                 let edit = ui.add(
                     egui::TextEdit::multiline(&mut self.chat_input)
                         .hint_text("Dile a tu Muse qué hacer…")
@@ -1891,11 +1948,10 @@ impl App {
                         .desired_width(f32::INFINITY)
                         .frame(egui::Frame::NONE),
                 );
-                let send_shortcut = edit.has_focus()
-                    && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+                self.composer_focused = edit.has_focus();
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Ctrl+Intro para enviar")
+                        egui::RichText::new("Intro para enviar · Ctrl+Intro, salto de línea")
                             .size(11.5)
                             .color(pal().muted),
                     );
@@ -3225,47 +3281,14 @@ impl eframe::App for App {
                             } else {
                                 title
                             };
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 4.0;
-                                let width = (ui.available_width() - 32.0).max(40.0);
-                                let (rect, response) = ui.allocate_exact_size(
-                                    egui::vec2(width, 30.0),
-                                    egui::Sense::click(),
-                                );
-                                let painter = ui.painter();
-                                if selected {
-                                    painter.rect_filled(rect, 8.0, pal().selected);
-                                } else if response.hovered() {
-                                    painter.rect_filled(rect, 8.0, pal().hover);
-                                }
-                                let label = fit_label(ui, &label, width - 20.0);
-                                painter.text(
-                                    egui::pos2(rect.left() + 10.0, rect.center().y),
-                                    egui::Align2::LEFT_CENTER,
-                                    &label,
-                                    egui::FontId::proportional(13.0),
-                                    if selected { pal().ink } else { pal().muted },
-                                );
-                                if response.clicked() {
-                                    self.active_chat = Some(id.clone());
-                                    self.page = Page::Chat;
-                                }
-                                if ui
-                                    .add_sized(
-                                        [28.0, 30.0],
-                                        egui::Button::new(
-                                            egui::RichText::new(ph::TRASH)
-                                                .size(13.5)
-                                                .color(pal().muted),
-                                        )
-                                        .fill(egui::Color32::TRANSPARENT)
-                                        .corner_radius(8.0),
-                                    )
-                                    .clicked()
-                                {
-                                    self.confirm_delete_chat = Some(id.clone());
-                                }
-                            });
+                            let (clicked, trash_clicked, _) = recent_row(ui, &label, selected);
+                            if clicked {
+                                self.active_chat = Some(id.clone());
+                                self.page = Page::Chat;
+                            }
+                            if trash_clicked {
+                                self.confirm_delete_chat = Some(id.clone());
+                            }
                         }
                         if let Some(id) = self.confirm_delete_chat.clone() {
                             ui.add_space(6.0);
@@ -3608,6 +3631,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut sidebar_width = 0.0;
         let mut central_width = 0.0;
+        let mut recent_right_edge = 0.0;
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -3631,7 +3655,13 @@ mod tests {
                         side_row(ui, ph::PLUS, "Nuevo", false);
                         side_row(ui, ph::GEAR, "Ajustes", true);
                         egui::ScrollArea::vertical().show(ui, |ui| {
-                            ui.label("New chat");
+                            let (_, _, edge) = recent_row(
+                                ui,
+                                "Prueba ·1 con un título muy largo que no cabe",
+                                true,
+                            );
+                            recent_right_edge = edge;
+                            recent_row(ui, "New chat", false);
                         });
                     });
                 egui::CentralPanel::default().show(ui, |ui| {
@@ -3645,6 +3675,10 @@ mod tests {
         assert!(
             (sidebar_width - 219.0).abs() < 1.0,
             "sidebar inner width should be 219, got {sidebar_width}"
+        );
+        assert!(
+            recent_right_edge <= 230.0,
+            "trash must stay inside the 240px sidebar, right edge {recent_right_edge}"
         );
         assert!(
             central_width > 1000.0,

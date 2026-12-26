@@ -777,7 +777,7 @@ async fn status(
         "allowed_roots": state.config.canonical_roots(),
         "max_read_bytes": state.config.max_read_bytes,
         "permission_mode": state.config.permission_mode,
-        "capabilities": ["list", "read", "tree", "search", "read_many", "propose_write", "propose_edit", "propose_delete", "propose_command", "proposals", "chat_inbox", "chat_reply"],
+        "capabilities": ["list", "read", "tree", "search", "read_many", "propose_write", "propose_edit", "propose_delete", "propose_command", "proposals", "chat_inbox", "chat_inbox_wait", "chat_reply"],
     }))
     .into_response()
 }
@@ -2337,8 +2337,14 @@ async fn chat_inbox(
     if let Some(r) = guard(&state, &headers, peer, "chat_inbox", "") {
         return r;
     }
-    let chats = load_chats(&chats_path(&state.config_path));
-    let mut orders: Vec<serde_json::Value> = Vec::new();
+    let orders = pending_orders(&state.config_path);
+    state.audit("chat_inbox", "", "ok");
+    Json(serde_json::json!({ "orders": orders })).into_response()
+}
+
+fn pending_orders(config_path: &Path) -> Vec<serde_json::Value> {
+    let chats = load_chats(&chats_path(config_path));
+    let mut orders = Vec::new();
     for chat in &chats {
         for message in &chat.messages {
             if message.role == ChatRole::User && message.status != OrderStatus::Done {
@@ -2353,8 +2359,40 @@ async fn chat_inbox(
             }
         }
     }
-    state.audit("chat_inbox", "", "ok");
-    Json(serde_json::json!({ "orders": orders })).into_response()
+    orders
+}
+
+#[derive(Deserialize)]
+struct WaitQuery {
+    #[serde(default)]
+    timeout: Option<u64>,
+}
+
+/// Long-polling: hold the request up to 25 s and answer the moment an
+/// order is pending, so a watching Muse reacts in seconds instead of
+/// hammering /v1/inbox. There is no public webhook into a personal
+/// Muse (checked 2026-12-27), so this is the honest near-instant path:
+/// the Muse keeps one wait open while it is watching, and otherwise
+/// checks the inbox on its own schedule.
+async fn chat_inbox_wait(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<WaitQuery>,
+) -> impl IntoResponse {
+    if let Some(r) = guard(&state, &headers, peer, "chat_inbox_wait", "") {
+        return r;
+    }
+    let timeout = std::time::Duration::from_secs(query.timeout.unwrap_or(25).min(25));
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let orders = pending_orders(&state.config_path);
+        if !orders.is_empty() || tokio::time::Instant::now() >= deadline {
+            state.audit("chat_inbox_wait", "", "ok");
+            return Json(serde_json::json!({ "orders": orders })).into_response();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
 }
 
 #[derive(Deserialize)]
@@ -2432,6 +2470,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/proposals", get(list_proposals))
         .route("/v1/command", post(propose_command))
         .route("/v1/inbox", get(chat_inbox))
+        .route("/v1/inbox/wait", get(chat_inbox_wait))
         .route("/v1/inbox/ack", post(chat_ack))
         .route("/v1/reply", post(chat_reply))
         .with_state(state)
