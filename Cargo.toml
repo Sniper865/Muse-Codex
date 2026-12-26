@@ -1,6 +1,6 @@
 [package]
 name = "musecodex"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2021"
 description = "A small, secure, read-only bridge that lets your personal Muse reach folders on your own PC over your private Tailscale network."
 license = "MIT"
@@ -22,7 +22,6 @@ rand = "0.9"
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "fs", "signal", "time"] }
 toml = "0.8"
 tower = { version = "0.5", features = ["util"] }
