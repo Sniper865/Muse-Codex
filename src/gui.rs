@@ -3117,9 +3117,13 @@ impl eframe::App for App {
         // Narrow, clean sidebar like Claude: Nuevo, Buscar,
         // Proyectos, then the chat/session list; small status text
         // at the bottom. No big buttons, no cards.
+        // exact_size, not default_size: in egui 0.38 default_size only
+        // sets the initial size and leaves max at infinity, so content
+        // that takes the available width (nav rows, chat list) made
+        // the sidebar swallow the whole window in v0.6.0.
         egui::Panel::left("sidebar")
             .resizable(false)
-            .default_size(240.0)
+            .exact_size(240.0)
             .frame(
                 egui::Frame::new()
                     .fill(pal().sidebar)
@@ -3584,6 +3588,59 @@ mod tests {
         assert!(!is_tailscale_ip("100.63.0.1"));
         assert!(!is_tailscale_ip("192.168.1.1"));
         assert!(!is_tailscale_ip("not-an-ip"));
+    }
+
+    /// Regression test for v0.6.0: the sidebar swallowed the whole
+    /// window because `default_size` leaves the panel max at infinity
+    /// and the nav rows take the available width. The sidebar must
+    /// stay at 240 px and leave the rest to the central panel.
+    #[test]
+    fn sidebar_stays_240px_and_central_panel_gets_the_rest() {
+        let ctx = egui::Context::default();
+        let mut sidebar_width = 0.0;
+        let mut central_width = 0.0;
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 800.0),
+            )),
+            ..Default::default()
+        };
+        // Two frames: egui panels settle their size on the second pass.
+        for _ in 0..2 {
+            let mut output = ctx.run_ui(input.clone(), |ui| {
+                egui::Panel::left("sidebar")
+                    .resizable(false)
+                    .exact_size(240.0)
+                    .frame(
+                        egui::Frame::new()
+                            .fill(pal().sidebar)
+                            .inner_margin(egui::Margin::same(10)),
+                    )
+                    .show(ui, |ui| {
+                        sidebar_width = ui.max_rect().width();
+                        side_row(ui, ph::PLUS, "Nuevo", false);
+                        side_row(ui, ph::GEAR, "Ajustes", true);
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.label("New chat");
+                        });
+                    });
+                egui::CentralPanel::default().show(ui, |ui| {
+                    central_width = ui.max_rect().width();
+                    ui.label("Hola, Dani");
+                });
+            });
+            output.textures_delta.clear();
+        }
+        // 240 total - 20 margins - 1 separator line = 219 inner.
+        assert!(
+            (sidebar_width - 219.0).abs() < 1.0,
+            "sidebar inner width should be 219, got {sidebar_width}"
+        );
+        assert!(
+            central_width > 1000.0,
+            "central panel should get the rest of 1280, got {central_width}"
+        );
     }
 
     #[test]
