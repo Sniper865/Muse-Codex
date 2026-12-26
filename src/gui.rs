@@ -1,5 +1,10 @@
 //! Native desktop GUI (egui/eframe). Double-clicking the executable opens
 //! this window; no terminal is involved in normal use.
+//!
+//! Look and feel: warm cream, terracotta accent, serif display titles and
+//! a quiet sidebar — a home for your Muse, not a server panel. Icons are
+//! drawn with the egui painter (no icon font, so no tofu boxes), and the
+//! token is never shown on screen unless explicitly revealed.
 
 use anyhow::Result;
 use eframe::egui;
@@ -7,20 +12,200 @@ use musecodex::{
     audit_path, is_unspecified_bind, load_shared_state, save_shared_state, state_path_for,
     validate_bind, Config, SharedState,
 };
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-const BG: egui::Color32 = egui::Color32::from_rgb(24, 24, 27);
-const SIDEBAR: egui::Color32 = egui::Color32::from_rgb(31, 31, 35);
-const CARD: egui::Color32 = egui::Color32::from_rgb(38, 38, 43);
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(56, 189, 248);
-const MUTED: egui::Color32 = egui::Color32::from_rgb(161, 161, 170);
-const GREEN: egui::Color32 = egui::Color32::from_rgb(74, 222, 128);
-const AMBER: egui::Color32 = egui::Color32::from_rgb(251, 191, 36);
-const RED: egui::Color32 = egui::Color32::from_rgb(248, 113, 113);
+const BG: egui::Color32 = egui::Color32::from_rgb(0xFA, 0xF9, 0xF5);
+const SIDEBAR: egui::Color32 = egui::Color32::from_rgb(0xF0, 0xEE, 0xE6);
+const CARD: egui::Color32 = egui::Color32::from_rgb(0xFF, 0xFF, 0xFF);
+const BORDER: egui::Color32 = egui::Color32::from_rgb(0xE6, 0xE2, 0xD6);
+const INK: egui::Color32 = egui::Color32::from_rgb(0x2B, 0x29, 0x24);
+const MUTED: egui::Color32 = egui::Color32::from_rgb(0x73, 0x6E, 0x62);
+const ACCENT: egui::Color32 = egui::Color32::from_rgb(0xC1, 0x5F, 0x3C);
+const ACCENT_SOFT: egui::Color32 = egui::Color32::from_rgb(0xF5, 0xE8, 0xE1);
+const SELECTED: egui::Color32 = egui::Color32::from_rgb(0xE9, 0xE5, 0xD8);
+const GREEN: egui::Color32 = egui::Color32::from_rgb(0x3E, 0x7C, 0x4F);
+const AMBER: egui::Color32 = egui::Color32::from_rgb(0xA6, 0x6A, 0x14);
+const RED: egui::Color32 = egui::Color32::from_rgb(0xB3, 0x40, 0x2E);
+
+fn serif(text: &str, size: f32) -> egui::RichText {
+    egui::RichText::new(text)
+        .family(egui::FontFamily::Name("serif".into()))
+        .size(size)
+        .color(INK)
+}
+
+fn body(text: &str) -> egui::RichText {
+    egui::RichText::new(text).size(14.5).color(INK)
+}
+
+fn muted_text(text: &str) -> egui::RichText {
+    egui::RichText::new(text).size(14.0).color(MUTED)
+}
+
+fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::new()
+        .fill(CARD)
+        .stroke(egui::Stroke::new(1.0, BORDER))
+        .corner_radius(16.0)
+        .shadow(egui::Shadow {
+            offset: [0, 1],
+            blur: 8,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(14),
+        })
+        .inner_margin(egui::Margin::same(22))
+        .show(ui, add);
+    ui.add_space(16.0);
+}
+
+fn card_title(ui: &mut egui::Ui, text: &str) {
+    ui.label(egui::RichText::new(text).size(16.0).strong().color(INK));
+    ui.add_space(6.0);
+}
+
+fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).size(15.0).color(CARD))
+            .fill(ACCENT)
+            .corner_radius(10.0)
+            .min_size(egui::vec2(0.0, 40.0)),
+    )
+}
+
+fn big_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add_sized(
+        [ui.available_width(), 50.0],
+        egui::Button::new(egui::RichText::new(label).size(16.5).color(CARD))
+            .fill(ACCENT)
+            .corner_radius(12.0),
+    )
+}
+
+fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).size(14.5).color(INK))
+            .fill(CARD)
+            .stroke(egui::Stroke::new(1.0, BORDER))
+            .corner_radius(10.0)
+            .min_size(egui::vec2(0.0, 38.0)),
+    )
+}
+
+fn quiet_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(egui::RichText::new(label).size(14.0).color(MUTED))
+            .fill(egui::Color32::TRANSPARENT)
+            .corner_radius(10.0)
+            .min_size(egui::vec2(0.0, 36.0)),
+    )
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Icon {
+    Home,
+    Folder,
+    Activity,
+    Settings,
+    Check,
+}
+
+/// Small line icons drawn with the painter, so nothing depends on an
+/// icon font being present.
+fn draw_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: egui::Color32) {
+    let stroke = egui::Stroke::new(1.7, color);
+    let c = rect.center();
+    let s = rect.width() / 2.0;
+    match icon {
+        Icon::Home => {
+            let roof_l = egui::pos2(c.x - s, c.y - s * 0.15);
+            let roof_t = egui::pos2(c.x, c.y - s);
+            let roof_r = egui::pos2(c.x + s, c.y - s * 0.15);
+            painter.line_segment([roof_l, roof_t], stroke);
+            painter.line_segment([roof_t, roof_r], stroke);
+            let body_rect = egui::Rect::from_min_max(
+                egui::pos2(c.x - s * 0.68, c.y - s * 0.28),
+                egui::pos2(c.x + s * 0.68, c.y + s * 0.9),
+            );
+            painter.rect_stroke(body_rect, 2.0, stroke, egui::StrokeKind::Middle);
+        }
+        Icon::Folder => {
+            let body_rect = egui::Rect::from_min_max(
+                egui::pos2(c.x - s, c.y - s * 0.55),
+                egui::pos2(c.x + s, c.y + s * 0.8),
+            );
+            painter.rect_stroke(body_rect, 3.0, stroke, egui::StrokeKind::Middle);
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - s, c.y - s * 0.55),
+                    egui::pos2(c.x - s * 0.35, c.y - s * 0.55),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - s * 0.35, c.y - s * 0.55),
+                    egui::pos2(c.x - s * 0.1, c.y - s * 0.2),
+                ],
+                stroke,
+            );
+        }
+        Icon::Activity => {
+            for (i, w) in [1.0_f32, 0.65, 0.85].iter().enumerate() {
+                let y = c.y - s * 0.6 + i as f32 * s * 0.6;
+                painter.line_segment(
+                    [egui::pos2(c.x - s, y), egui::pos2(c.x - s + 2.0 * s * w, y)],
+                    stroke,
+                );
+            }
+        }
+        Icon::Settings => {
+            painter.circle_stroke(c, s * 0.42, stroke);
+            for i in 0..6 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_3;
+                let dir = egui::vec2(a.cos(), a.sin());
+                painter.line_segment([c + dir * s * 0.62, c + dir * s * 0.95], stroke);
+            }
+        }
+        Icon::Check => {
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - s * 0.8, c.y + s * 0.05),
+                    egui::pos2(c.x - s * 0.25, c.y + s * 0.65),
+                ],
+                egui::Stroke::new(2.2, color),
+            );
+            painter.line_segment(
+                [
+                    egui::pos2(c.x - s * 0.25, c.y + s * 0.65),
+                    egui::pos2(c.x + s * 0.85, c.y - s * 0.7),
+                ],
+                egui::Stroke::new(2.2, color),
+            );
+        }
+    }
+}
+
+/// Muse Codex's own mark: a warm four-point spark.
+fn draw_mark(painter: &egui::Painter, center: egui::Pos2, radius: f32) {
+    for i in 0..4 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_4;
+        let dir = egui::vec2(a.cos(), a.sin());
+        painter.line_segment(
+            [center - dir * radius * 0.25, center + dir * radius],
+            egui::Stroke::new(radius * 0.42, ACCENT),
+        );
+    }
+    painter.circle_filled(center, radius * 0.22, ACCENT);
+}
+
+fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 5.0, color);
+}
 
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
@@ -32,21 +217,22 @@ enum Page {
 
 enum TunnelState {
     Off,
-    Downloading,
     Connecting,
     Active(String),
     Failed(String),
 }
 
 enum TunnelEvent {
-    Ready(PathBuf),
     Url(String),
-    Failed(String),
+    /// Last line ssh printed, kept so a failure can say why.
+    Log(String),
 }
 
 struct TunnelHandle {
-    child: Option<Child>,
+    child: Child,
     events: mpsc::Receiver<TunnelEvent>,
+    started: Instant,
+    last_log: Option<String>,
 }
 
 enum ServerState {
@@ -92,11 +278,7 @@ impl App {
             config,
             config_path,
             first_run,
-            page: if first_run {
-                Page::Folders
-            } else {
-                Page::Status
-            },
+            page: Page::Status,
             server: None,
             state: ServerState::Stopped,
             paused,
@@ -105,7 +287,9 @@ impl App {
             bind_input,
             confirm_remove: None,
             confirm_token: false,
-            show_token: first_run,
+            // The token is never on screen by default. It was exposed in
+            // screenshots three times because the app displayed it.
+            show_token: false,
             copied_until: None,
             tunnel: None,
             tunnel_state: TunnelState::Off,
@@ -120,6 +304,11 @@ impl App {
 
     fn has_folders(&self) -> bool {
         !self.config.canonical_roots().is_empty()
+    }
+
+    /// First run, or setup never finished: one welcome screen, two steps.
+    fn needs_setup(&self) -> bool {
+        self.first_run || !self.has_folders()
     }
 
     fn maybe_autostart(&mut self) {
@@ -215,7 +404,18 @@ impl App {
         }
     }
 
+    fn pick_folder(&mut self) {
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title("Choose a folder your Muse may read")
+            .pick_folder()
+        {
+            self.add_folder(&dir.to_string_lossy());
+        }
+    }
+
     fn copy_to_clipboard(&mut self, text: &str, what: &str) -> bool {
+        // Write to the OS clipboard directly with arboard and read it back
+        // to verify; never claim success that did not happen.
         let result = arboard::Clipboard::new()
             .and_then(|mut clipboard| {
                 clipboard.set_text(text.to_string())?;
@@ -244,14 +444,21 @@ impl App {
     }
 
     fn copy_token(&mut self) {
-        // Write to the OS clipboard directly with arboard and read it back
-        // to verify. egui's ctx.copy_text alone silently did nothing in
-        // v0.2.0 because eframe was built without its `clipboard` feature.
         let token = self.config.token.clone();
-        if self.copy_to_clipboard(&token, "token") {
+        if self.copy_to_clipboard(&token, "Token") {
             self.copied_until = Some(Instant::now() + Duration::from_secs(3));
         } else {
             self.copied_until = None;
+        }
+    }
+
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        let state = SharedState {
+            paused: self.paused,
+        };
+        if let Err(e) = save_shared_state(&state_path_for(&self.config_path), &state) {
+            self.message = Some((format!("Could not save pause state: {e:#}"), true));
         }
     }
 
@@ -261,7 +468,7 @@ impl App {
         }
         if !self.has_folders() {
             self.message = Some((
-                "Add a folder first; the tunnel needs the bridge running.".into(),
+                "Choose a folder first; the tunnel needs the bridge running.".into(),
                 true,
             ));
             return;
@@ -285,49 +492,26 @@ impl App {
         }
         self.start_server();
 
+        // Plain SSH to localhost.run using the OpenSSH client Windows
+        // already ships; nothing is downloaded.
+        let Some(ssh) = crate::tunnel::find_ssh() else {
+            self.tunnel_state = TunnelState::Failed(
+                "Windows OpenSSH client (ssh.exe) not found. Install it in Settings > Apps > Optional features > OpenSSH Client, then try again."
+                    .into(),
+            );
+            return;
+        };
         let dir = self
             .config_path
             .parent()
             .map(|d| d.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
-        let (tx, rx) = mpsc::channel();
-        self.tunnel = Some(TunnelHandle {
-            child: None,
-            events: rx,
-        });
-        self.tunnel_state = TunnelState::Downloading;
-        std::thread::spawn(move || {
-            let exe = match crate::tunnel::ensure_cloudflared(&dir) {
-                Ok(exe) => exe,
-                Err(e) => {
-                    let _ = tx.send(TunnelEvent::Failed(format!("{e:#}")));
-                    return;
-                }
-            };
-            // The child process is spawned by the UI thread (it owns the
-            // handle so it can kill it); this thread only fetched the
-            // verified binary.
-            let _ = tx.send(TunnelEvent::Ready(exe));
-        });
-    }
-
-    fn spawn_cloudflared(&mut self, exe: PathBuf) {
-        let port = self
-            .config
-            .bind
-            .rsplit(':')
-            .next()
-            .and_then(|p| p.parse::<u16>().ok())
-            .unwrap_or(8765);
-        let mut cmd = Command::new(&exe);
-        cmd.args([
-            "tunnel",
-            "--url",
-            &format!("http://127.0.0.1:{port}"),
-            "--no-autoupdate",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        let known_hosts = crate::tunnel::known_hosts_path(&dir);
+        let mut cmd = Command::new(&ssh);
+        cmd.args(crate::tunnel::ssh_args(port, &known_hosts))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -336,49 +520,44 @@ impl App {
         }
         match cmd.spawn() {
             Ok(mut child) => {
-                self.tunnel_state = TunnelState::Connecting;
-                if let Some(handle) = &mut self.tunnel {
-                    // Forward cloudflared's log lines to the UI via a
-                    // second channel merged into the same receiver by
-                    // reusing a forwarding thread per stream.
-                    let (tx, rx) = mpsc::channel::<TunnelEvent>();
-                    if let Some(stderr) = child.stderr.take() {
-                        let tx = tx.clone();
-                        std::thread::spawn(move || {
-                            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                                if let Some(url) = crate::tunnel::parse_tunnel_url(&line) {
-                                    let _ = tx.send(TunnelEvent::Url(url));
-                                }
+                let (tx, rx) = mpsc::channel::<TunnelEvent>();
+                let streams: Vec<Box<dyn Read + Send>> = vec![
+                    Box::new(child.stdout.take().expect("stdout piped")),
+                    Box::new(child.stderr.take().expect("stderr piped")),
+                ];
+                for stream in streams {
+                    let tx = tx.clone();
+                    std::thread::spawn(move || {
+                        for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                            if let Some(url) = crate::tunnel::parse_tunnel_url(&line) {
+                                let _ = tx.send(TunnelEvent::Url(url));
+                            } else if !line.trim().is_empty() {
+                                let _ = tx.send(TunnelEvent::Log(line.trim().to_string()));
                             }
-                        });
-                    }
-                    if let Some(stdout) = child.stdout.take() {
-                        std::thread::spawn(move || {
-                            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                                if let Some(url) = crate::tunnel::parse_tunnel_url(&line) {
-                                    let _ = tx.send(TunnelEvent::Url(url));
-                                }
-                            }
-                        });
-                    }
-                    handle.events = rx;
-                    handle.child = Some(child);
+                        }
+                    });
                 }
+                self.tunnel = Some(TunnelHandle {
+                    child,
+                    events: rx,
+                    started: Instant::now(),
+                    last_log: None,
+                });
+                self.tunnel_state = TunnelState::Connecting;
             }
             Err(e) => {
-                self.tunnel = None;
-                self.tunnel_state =
-                    TunnelState::Failed(format!("Could not start cloudflared: {e}"));
+                self.tunnel_state = TunnelState::Failed(format!(
+                    "Could not start the Windows OpenSSH client ({}): {e}",
+                    ssh.display()
+                ));
             }
         }
     }
 
     fn stop_tunnel(&mut self) {
         if let Some(mut handle) = self.tunnel.take() {
-            if let Some(mut child) = handle.child.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
+            let _ = handle.child.kill();
+            let _ = handle.child.wait();
         }
         self.tunnel_state = TunnelState::Off;
     }
@@ -392,31 +571,46 @@ impl App {
         }
         for ev in events {
             match ev {
-                TunnelEvent::Ready(exe) => self.spawn_cloudflared(exe),
                 TunnelEvent::Url(url) => {
                     self.tunnel_state = TunnelState::Active(url);
                 }
-                TunnelEvent::Failed(e) => {
-                    self.tunnel = None;
-                    self.tunnel_state = TunnelState::Failed(e);
+                TunnelEvent::Log(line) => {
+                    if let Some(handle) = &mut self.tunnel {
+                        handle.last_log = Some(line);
+                    }
                 }
             }
         }
-        // If cloudflared died on its own, say so instead of showing a
-        // dead URL as active.
-        let mut died = false;
+        // If ssh died on its own, say so (with its last words) instead of
+        // showing a dead address as active. Also give up if no address
+        // arrives in reasonable time.
+        let mut failure: Option<String> = None;
         if let Some(handle) = &mut self.tunnel {
-            if let Some(child) = &mut handle.child {
-                if let Ok(Some(_status)) = child.try_wait() {
-                    died = true;
+            match handle.child.try_wait() {
+                Ok(Some(status)) => {
+                    failure = Some(match &handle.last_log {
+                        Some(line) => format!("The tunnel stopped ({status}): {line}"),
+                        None => format!(
+                            "The tunnel stopped ({status}). Turn it on again to get a new address."
+                        ),
+                    });
                 }
+                Ok(None) => {
+                    if matches!(self.tunnel_state, TunnelState::Connecting)
+                        && handle.started.elapsed() > Duration::from_secs(45)
+                    {
+                        failure = Some(
+                            "The tunnel did not produce an address in 45 seconds. Check your internet connection and try again."
+                                .into(),
+                        );
+                    }
+                }
+                Err(_) => {}
             }
         }
-        if died {
-            self.tunnel = None;
-            self.tunnel_state = TunnelState::Failed(
-                "The tunnel process stopped. Turn it on again to get a new address.".into(),
-            );
+        if let Some(message) = failure {
+            self.stop_tunnel();
+            self.tunnel_state = TunnelState::Failed(message);
         }
     }
 
@@ -432,6 +626,17 @@ impl App {
         lines.reverse();
         lines.truncate(100);
         self.activity = lines;
+    }
+
+    fn message_line(&self, ui: &mut egui::Ui) {
+        if let Some((text, is_error)) = &self.message {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(text).size(14.0).color(if *is_error {
+                RED
+            } else {
+                GREEN
+            }));
+        }
     }
 }
 
@@ -472,306 +677,381 @@ pub fn is_tailscale_ip(ip: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(CARD)
-        .corner_radius(14.0)
-        .inner_margin(egui::Margin::same(18))
-        .show(ui, add);
-    ui.add_space(14.0);
-}
-
-fn heading(ui: &mut egui::Ui, text: &str) {
-    ui.label(
-        egui::RichText::new(text)
-            .size(26.0)
-            .strong()
-            .color(egui::Color32::WHITE),
-    );
-    ui.add_space(6.0);
-}
-
-fn muted(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text).size(14.0).color(MUTED));
-}
-
 impl App {
-    fn status_page(&mut self, ui: &mut egui::Ui) {
-        heading(ui, "Your Muse, at home on this PC");
-        muted(
-            ui,
-            "This is where your Muse lives on your computer: the folders and projects it can see, what it has read, and the keys to pause or disconnect it. Read-only for now, over your private Tailscale network, nothing exposed to the internet.",
-        );
-        ui.add_space(16.0);
-
-        if self.first_run {
-            card(ui, |ui| {
-                ui.label(
-                    egui::RichText::new("Welcome — setup is almost done")
-                        .size(17.0)
-                        .strong()
-                        .color(ACCENT),
-                );
-                ui.add_space(6.0);
-                muted(ui, "1. Copy your token below and give it to your Muse.");
-                muted(ui, "2. Add a folder in the Folders section.");
-                muted(
-                    ui,
-                    "3. The bridge starts by itself. That's it — no terminal.",
-                );
-            });
-        }
-
-        let (dot, label, detail) = match &self.state {
-            ServerState::Running if self.paused => (
-                AMBER,
-                "Paused".to_string(),
-                "Access is paused; your Muse cannot read anything right now.".to_string(),
-            ),
-            ServerState::Running => (
-                GREEN,
-                "Connected — your Muse can see your folders".to_string(),
-                format!("Listening on http://{} · read-only · only the folders you authorized can be read.", self.config.bind),
-            ),
-            ServerState::Waiting => (
-                AMBER,
-                "Waiting for a folder".to_string(),
-                "Add at least one authorized folder and the bridge will start.".to_string(),
-            ),
-            ServerState::Stopped => (
-                MUTED,
-                "Stopped".to_string(),
-                "The bridge is not running.".to_string(),
-            ),
-            ServerState::Failed(e) => (RED, "Could not start".to_string(), e.clone()),
-        };
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("●").size(18.0).color(dot));
-                ui.label(
-                    egui::RichText::new(label)
-                        .size(17.0)
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                );
-            });
-            ui.add_space(6.0);
-            muted(ui, &detail);
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if matches!(self.state, ServerState::Running) {
-                    if ui.button("Stop").clicked() {
-                        self.stop_server();
-                    }
-                } else if ui.button("Start").clicked() {
-                    self.maybe_autostart();
-                }
-                let pause_label = if self.paused {
-                    "Resume access"
-                } else {
-                    "Pause access"
-                };
-                if ui.button(pause_label).clicked() {
-                    self.paused = !self.paused;
-                    let state = SharedState {
-                        paused: self.paused,
-                    };
-                    if let Err(e) = save_shared_state(&state_path_for(&self.config_path), &state) {
-                        self.message = Some((format!("Could not save pause state: {e:#}"), true));
-                    }
-                }
-            });
+    /// One welcome screen, two steps: choose a folder, connect.
+    fn setup_page(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(36.0);
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
+            draw_mark(ui.painter(), rect.center(), 22.0);
+            ui.add_space(10.0);
+            ui.label(serif("Your Muse, at home on this PC", 30.0));
+            ui.add_space(8.0);
+            ui.label(muted_text(
+                "Two steps and your Muse can see the folders you choose. Read-only, nothing to install.",
+            ));
+            ui.add_space(28.0);
         });
+        ui.set_max_width(560.0);
 
+        // Step 1: folder
         card(ui, |ui| {
-            ui.label(
-                egui::RichText::new("Your token")
-                    .size(17.0)
-                    .strong()
-                    .color(egui::Color32::WHITE),
-            );
-            ui.add_space(6.0);
-            muted(ui, "Give this to your Muse. Treat it like a password.");
-            ui.add_space(10.0);
-            let shown = if self.show_token {
-                self.config.token.clone()
-            } else {
-                "•".repeat(32)
-            };
-            ui.label(
-                egui::RichText::new(shown)
-                    .monospace()
-                    .size(13.0)
-                    .color(ACCENT),
-            );
-            ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let just_copied = self
-                    .copied_until
-                    .map(|until| Instant::now() < until)
-                    .unwrap_or(false);
-                let copy_label = if just_copied {
-                    "Copied ✓"
-                } else {
-                    "Copy token"
-                };
-                if ui.button(copy_label).clicked() {
-                    self.copy_token();
-                }
-                let label = if self.show_token { "Hide" } else { "Show" };
-                if ui.button(label).clicked() {
-                    self.show_token = !self.show_token;
-                }
-                if ui.button("Generate new token").clicked() {
-                    self.confirm_token = true;
-                }
-            });
-            if self.confirm_token {
-                ui.add_space(10.0);
+                step_badge(ui, "1");
                 ui.label(
-                    egui::RichText::new("The old token will stop working immediately. Continue?")
-                        .color(AMBER),
+                    egui::RichText::new("Choose a folder your Muse may read")
+                        .size(16.0)
+                        .strong()
+                        .color(INK),
                 );
-                ui.horizontal(|ui| {
-                    if ui.button("Yes, generate new").clicked() {
-                        self.config.regenerate_token();
-                        self.confirm_token = false;
-                        self.show_token = true;
-                        if self.save() {
-                            self.message =
-                                Some(("New token generated. Give it to your Muse.".into(), false));
-                            self.restart_server();
-                        }
-                    }
-                    if ui.button("Cancel").clicked() {
-                        self.confirm_token = false;
-                    }
-                });
+            });
+            ui.add_space(12.0);
+            let roots: Vec<PathBuf> = self.config.allowed_roots.clone();
+            if roots.is_empty() {
+                if big_primary_button(ui, "Choose folder").clicked() {
+                    self.pick_folder();
+                }
+            } else {
+                for root in &roots {
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                        draw_icon(ui.painter(), rect, Icon::Check, GREEN);
+                        ui.label(body(&root.display().to_string()));
+                    });
+                    ui.add_space(4.0);
+                }
+                ui.add_space(6.0);
+                if secondary_button(ui, "Add another folder").clicked() {
+                    self.pick_folder();
+                }
             }
         });
 
+        // Step 2: connect
         card(ui, |ui| {
-            ui.label(
-                egui::RichText::new("Connect your Muse")
-                    .size(17.0)
-                    .strong()
-                    .color(egui::Color32::WHITE),
-            );
-            ui.add_space(6.0);
-            muted(
-                ui,
-                "No Tailscale needed: turn on the built-in tunnel and your Muse reaches this PC through a temporary public https address. The address is on the internet, protected by your token; failed token attempts are rate-limited and logged. The address changes every time you turn the tunnel on, and stops working when you turn it off or close the app. Tailscale remains the more private option.",
-            );
+            ui.horizontal(|ui| {
+                step_badge(ui, "2");
+                ui.label(
+                    egui::RichText::new("Connect your Muse")
+                        .size(16.0)
+                        .strong()
+                        .color(INK),
+                );
+            });
             ui.add_space(12.0);
-            match &self.tunnel_state {
+            match self.tunnel_state.clone_shallow() {
                 TunnelState::Off => {
-                    if ui.button("Turn on tunnel").clicked() {
+                    let enabled = self.has_folders();
+                    let button = egui::Button::new(
+                        egui::RichText::new("Connect your Muse")
+                            .size(16.5)
+                            .color(CARD),
+                    )
+                    .fill(if enabled { ACCENT } else { MUTED })
+                    .corner_radius(12.0);
+                    if ui
+                        .add_enabled(enabled, button)
+                        .on_disabled_hover_text("Choose a folder first")
+                        .clicked()
+                    {
                         self.start_tunnel();
                     }
-                }
-                TunnelState::Downloading => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        muted(ui, &format!("Downloading the official Cloudflare tunnel client v{} (first time only, checksum-verified)…", crate::tunnel::CLOUDFLARED_VERSION));
-                    });
-                    if ui.button("Cancel").clicked() {
-                        self.stop_tunnel();
-                    }
+                    ui.add_space(10.0);
+                    ui.label(muted_text(
+                        "Creates a temporary public address for this PC. It is protected by your token, changes every time, and stops working when you disconnect or close the app.",
+                    ));
                 }
                 TunnelState::Connecting => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        muted(ui, "Connecting…");
+                        ui.label(body("Connecting…"));
                     });
-                    if ui.button("Turn off tunnel").clicked() {
-                        self.stop_tunnel();
-                    }
                 }
                 TunnelState::Active(url) => {
-                    let url = url.clone();
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("●").size(18.0).color(GREEN));
-                        ui.label(
-                            egui::RichText::new("Tunnel active")
-                                .size(17.0)
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                        );
-                    });
-                    ui.add_space(8.0);
-                    muted(ui, "Give this address and your token to your Muse:");
-                    ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(&url)
-                            .monospace()
-                            .size(14.0)
-                            .color(ACCENT),
-                    );
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        let just_copied = self
-                            .url_copied_until
-                            .map(|until| Instant::now() < until)
-                            .unwrap_or(false);
-                        let label = if just_copied {
-                            "Copied ✓"
-                        } else {
-                            "Copy address"
-                        };
-                        if ui.button(label).clicked() && self.copy_to_clipboard(&url, "address") {
-                            self.url_copied_until = Some(Instant::now() + Duration::from_secs(3));
-                        }
-                        if ui.button("Turn off tunnel").clicked() {
-                            self.stop_tunnel();
-                        }
-                    });
+                    self.connected_block(ui, &url);
                 }
                 TunnelState::Failed(e) => {
-                    let e = e.clone();
-                    ui.label(egui::RichText::new(format!("Tunnel failed: {e}")).color(RED));
-                    ui.add_space(8.0);
-                    if ui.button("Try again").clicked() {
+                    ui.label(egui::RichText::new(format!("Connection failed: {e}")).color(RED));
+                    ui.add_space(10.0);
+                    if primary_button(ui, "Try again").clicked() {
                         self.tunnel_state = TunnelState::Off;
                         self.start_tunnel();
                     }
                 }
             }
         });
+        self.message_line(ui);
+    }
+
+    /// Address + what to do with it, shared by setup and Home.
+    fn connected_block(&mut self, ui: &mut egui::Ui, url: &str) {
+        ui.horizontal(|ui| {
+            status_dot(ui, GREEN);
+            ui.label(
+                egui::RichText::new("Connected")
+                    .size(16.0)
+                    .strong()
+                    .color(INK),
+            );
+        });
+        ui.add_space(12.0);
+        egui::Frame::new()
+            .fill(BG)
+            .stroke(egui::Stroke::new(1.0, BORDER))
+            .corner_radius(12.0)
+            .inner_margin(egui::Margin::same(14))
+            .show(ui, |ui| {
+                ui.label(
+                    egui::RichText::new(url)
+                        .monospace()
+                        .size(15.0)
+                        .color(ACCENT),
+                );
+            });
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let just_copied = self
+                .url_copied_until
+                .map(|until| Instant::now() < until)
+                .unwrap_or(false);
+            let label = if just_copied {
+                "Copied"
+            } else {
+                "Copy address"
+            };
+            if primary_button(ui, label).clicked() && self.copy_to_clipboard(url, "Address") {
+                self.url_copied_until = Some(Instant::now() + Duration::from_secs(3));
+            }
+            let token_copied = self
+                .copied_until
+                .map(|until| Instant::now() < until)
+                .unwrap_or(false);
+            let token_label = if token_copied {
+                "Token copied"
+            } else {
+                "Copy token"
+            };
+            if secondary_button(ui, token_label).clicked() {
+                self.copy_token();
+            }
+        });
+        ui.add_space(12.0);
+        ui.label(muted_text(
+            "Paste the address to your Muse. When it asks for the token, enter it in the secure card it shows you — never paste the token in chat.",
+        ));
+    }
+
+    fn status_page(&mut self, ui: &mut egui::Ui) {
+        ui.label(serif("Your Muse, at home on this PC", 28.0));
+        ui.add_space(6.0);
+        ui.label(muted_text(
+            "The folders it can see, what it has read, and the keys to pause or disconnect it. Read-only.",
+        ));
+        ui.add_space(20.0);
+
+        // Connection
+        card(ui, |ui| match self.tunnel_state.clone_shallow() {
+            TunnelState::Active(url) => {
+                self.connected_block(ui, &url);
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, "Disconnect").clicked() {
+                        self.stop_tunnel();
+                    }
+                    let pause_label = if self.paused {
+                        "Resume access"
+                    } else {
+                        "Pause access"
+                    };
+                    if secondary_button(ui, pause_label).clicked() {
+                        self.toggle_pause();
+                    }
+                });
+                if self.paused {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Access is paused; your Muse cannot read anything right now.",
+                        )
+                        .color(AMBER),
+                    );
+                }
+            }
+            TunnelState::Connecting => {
+                card_title(ui, "Connect your Muse");
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(body("Connecting…"));
+                });
+                ui.add_space(10.0);
+                if secondary_button(ui, "Cancel").clicked() {
+                    self.stop_tunnel();
+                }
+            }
+            TunnelState::Off => {
+                card_title(ui, "Connect your Muse");
+                let (dot, label) = match &self.state {
+                    ServerState::Running if self.paused => (AMBER, "Paused"),
+                    ServerState::Running => (
+                        GREEN,
+                        "Ready — your Muse can connect when you turn the tunnel on",
+                    ),
+                    ServerState::Waiting => (AMBER, "Waiting for a folder"),
+                    ServerState::Stopped => (MUTED, "Stopped"),
+                    ServerState::Failed(_) => (RED, "Could not start"),
+                };
+                ui.horizontal(|ui| {
+                    status_dot(ui, dot);
+                    ui.label(body(label));
+                });
+                if let ServerState::Failed(e) = &self.state {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new(e.clone()).color(RED));
+                }
+                ui.add_space(14.0);
+                if big_primary_button(ui, "Connect your Muse").clicked() {
+                    self.start_tunnel();
+                }
+                ui.add_space(10.0);
+                ui.label(muted_text(
+                        "Temporary public address protected by your token; it changes every time and dies when you disconnect. Prefer no public address? Use Tailscale in Settings.",
+                    ));
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let pause_label = if self.paused {
+                        "Resume access"
+                    } else {
+                        "Pause access"
+                    };
+                    if quiet_button(ui, pause_label).clicked() {
+                        self.toggle_pause();
+                    }
+                    if matches!(self.state, ServerState::Running) {
+                        if quiet_button(ui, "Stop bridge").clicked() {
+                            self.stop_server();
+                        }
+                    } else if quiet_button(ui, "Start bridge").clicked() {
+                        self.maybe_autostart();
+                    }
+                });
+            }
+            TunnelState::Failed(e) => {
+                card_title(ui, "Connect your Muse");
+                ui.label(egui::RichText::new(format!("Connection failed: {e}")).color(RED));
+                ui.add_space(10.0);
+                if primary_button(ui, "Try again").clicked() {
+                    self.tunnel_state = TunnelState::Off;
+                    self.start_tunnel();
+                }
+            }
+        });
+
+        // Folders summary
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Folders your Muse can see")
+                        .size(16.0)
+                        .strong()
+                        .color(INK),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if quiet_button(ui, "Manage").clicked() {
+                        self.page = Page::Folders;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            let roots: Vec<PathBuf> = self.config.allowed_roots.clone();
+            if roots.is_empty() {
+                ui.label(muted_text("No folders yet."));
+            } else {
+                for root in &roots {
+                    ui.horizontal(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                        draw_icon(ui.painter(), rect, Icon::Folder, MUTED);
+                        ui.label(body(&root.display().to_string()));
+                    });
+                    ui.add_space(4.0);
+                }
+            }
+            ui.add_space(8.0);
+            if secondary_button(ui, "Add folder").clicked() {
+                self.pick_folder();
+            }
+        });
+
+        // Recent activity
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Recent activity")
+                        .size(16.0)
+                        .strong()
+                        .color(INK),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if quiet_button(ui, "View all").clicked() {
+                        self.page = Page::Activity;
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            if self.activity.is_empty() {
+                ui.label(muted_text(
+                    "Nothing yet. What your Muse reads will appear here.",
+                ));
+            } else {
+                for line in self.activity.iter().take(5) {
+                    ui.label(
+                        egui::RichText::new(line)
+                            .monospace()
+                            .size(12.5)
+                            .color(MUTED),
+                    );
+                    ui.add_space(2.0);
+                }
+            }
+        });
+        self.message_line(ui);
     }
 
     fn folders_page(&mut self, ui: &mut egui::Ui) {
-        heading(ui, "Folders your Muse can see");
-        muted(
-            ui,
+        ui.label(serif("Folders your Muse can see", 28.0));
+        ui.add_space(6.0);
+        ui.label(muted_text(
             "Your projects and folders, shared with your Muse. Everything else on this PC stays private.",
-        );
-        ui.add_space(16.0);
+        ));
+        ui.add_space(20.0);
 
         card(ui, |ui| {
-            if self.config.allowed_roots.is_empty() {
-                muted(ui, "No folders yet. Add your first one below.");
-            }
             let roots: Vec<PathBuf> = self.config.allowed_roots.clone();
+            if roots.is_empty() {
+                ui.label(muted_text("No folders yet. Add your first one below."));
+            }
             for (i, root) in roots.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("📁").size(16.0));
-                    ui.label(
-                        egui::RichText::new(root.display().to_string())
-                            .monospace()
-                            .size(13.0)
-                            .color(egui::Color32::WHITE),
-                    );
-                    if ui.button("Remove").clicked() {
-                        self.confirm_remove = Some(i);
-                    }
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                    draw_icon(ui.painter(), rect, Icon::Folder, ACCENT);
+                    ui.label(body(&root.display().to_string()));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if quiet_button(ui, "Remove").clicked() {
+                            self.confirm_remove = Some(i);
+                        }
+                    });
                 });
                 if self.confirm_remove == Some(i) {
+                    ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("Remove this folder from the allowlist?")
                                 .color(AMBER),
                         );
-                        if ui.button("Yes, remove").clicked() {
+                        if secondary_button(ui, "Yes, remove").clicked() {
                             self.config.remove_root(i);
                             self.confirm_remove = None;
                             if self.save() {
@@ -779,33 +1059,22 @@ impl App {
                                 self.restart_server();
                             }
                         }
-                        if ui.button("Cancel").clicked() {
+                        if quiet_button(ui, "Cancel").clicked() {
                             self.confirm_remove = None;
                         }
                     });
                 }
-                ui.add_space(6.0);
+                ui.add_space(8.0);
             }
         });
 
         card(ui, |ui| {
-            ui.label(
-                egui::RichText::new("Add a folder")
-                    .size(17.0)
-                    .strong()
-                    .color(egui::Color32::WHITE),
-            );
-            ui.add_space(10.0);
-            if ui.button("Choose folder…").clicked() {
-                if let Some(dir) = rfd::FileDialog::new()
-                    .set_title("Choose a folder your Muse may read")
-                    .pick_folder()
-                {
-                    self.add_folder(&dir.to_string_lossy());
-                }
+            card_title(ui, "Add a folder");
+            if primary_button(ui, "Choose folder").clicked() {
+                self.pick_folder();
             }
-            ui.add_space(12.0);
-            muted(ui, "…or paste a path:");
+            ui.add_space(14.0);
+            ui.label(muted_text("…or paste a path:"));
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let edit = ui.add(
@@ -814,24 +1083,25 @@ impl App {
                         .desired_width(420.0),
                 );
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if ui.button("Add").clicked() || enter {
+                if secondary_button(ui, "Add").clicked() || enter {
                     let input = self.folder_input.clone();
                     self.add_folder(&input);
                 }
             });
         });
+        self.message_line(ui);
     }
 
     fn activity_page(&mut self, ui: &mut egui::Ui) {
-        heading(ui, "What your Muse has read");
-        muted(
-            ui,
+        ui.label(serif("What your Muse has read", 28.0));
+        ui.add_space(6.0);
+        ui.label(muted_text(
             "Every access is recorded here. Tokens and file contents are never logged.",
-        );
-        ui.add_space(16.0);
+        ));
+        ui.add_space(20.0);
         card(ui, |ui| {
             if self.activity.is_empty() {
-                muted(ui, "No activity yet.");
+                ui.label(muted_text("No activity yet."));
             } else {
                 egui::ScrollArea::vertical()
                     .max_height(520.0)
@@ -843,44 +1113,117 @@ impl App {
                                     .size(12.5)
                                     .color(MUTED),
                             );
+                            ui.add_space(2.0);
                         }
                     });
             }
         });
+        self.message_line(ui);
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
-        heading(ui, "Settings");
-        ui.add_space(10.0);
+        ui.label(serif("Settings", 28.0));
+        ui.add_space(20.0);
+
+        // Token: hidden unless explicitly revealed, with a warning.
         card(ui, |ui| {
-            ui.label(
-                egui::RichText::new("Listen address")
-                    .size(17.0)
-                    .strong()
-                    .color(egui::Color32::WHITE),
-            );
-            ui.add_space(6.0);
-            muted(
-                ui,
-                "127.0.0.1 is this PC only. For Tailscale, use this PC's 100.x address so your Muse can reach it over your private network.",
-            );
-            if let Some(ip) = self.tailscale_ip.clone() {
+            card_title(ui, "Your token");
+            ui.label(muted_text(
+                "The key your Muse uses to connect. Treat it like a password: enter it only in the secure card your Muse shows you, never in chat or screenshots.",
+            ));
+            ui.add_space(12.0);
+            if self.show_token {
+                egui::Frame::new()
+                    .fill(ACCENT_SOFT)
+                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .corner_radius(12.0)
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(&self.config.token)
+                                .monospace()
+                                .size(13.0)
+                                .color(INK),
+                        );
+                    });
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Anyone who sees this can read your authorized folders. Hide it before sharing your screen.",
+                    )
+                    .size(13.5)
+                    .color(AMBER),
+                );
+                ui.add_space(10.0);
+            }
+            ui.horizontal(|ui| {
+                let just_copied = self
+                    .copied_until
+                    .map(|until| Instant::now() < until)
+                    .unwrap_or(false);
+                let copy_label = if just_copied { "Copied" } else { "Copy token" };
+                if primary_button(ui, copy_label).clicked() {
+                    self.copy_token();
+                }
+                let label = if self.show_token { "Hide" } else { "Show" };
+                if secondary_button(ui, label).clicked() {
+                    self.show_token = !self.show_token;
+                }
+                if quiet_button(ui, "Generate new token").clicked() {
+                    self.confirm_token = true;
+                }
+            });
+            if self.confirm_token {
+                ui.add_space(12.0);
+                ui.label(
+                    egui::RichText::new("The old token will stop working immediately. Continue?")
+                        .color(AMBER),
+                );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(format!("Tailscale detected: {ip}")).color(GREEN));
-                    if ui.button("Use this address").clicked() {
+                    if secondary_button(ui, "Yes, generate new").clicked() {
+                        self.config.regenerate_token();
+                        self.confirm_token = false;
+                        // New token stays hidden too; copy it, don't display it.
+                        self.show_token = false;
+                        if self.save() {
+                            self.message = Some((
+                                "New token generated. Copy it and give it to your Muse.".into(),
+                                false,
+                            ));
+                            self.restart_server();
+                        }
+                    }
+                    if quiet_button(ui, "Cancel").clicked() {
+                        self.confirm_token = false;
+                    }
+                });
+            }
+        });
+
+        card(ui, |ui| {
+            card_title(ui, "Connection address");
+            ui.label(muted_text(
+                "127.0.0.1 is this PC only, which is what the tunnel uses. For Tailscale, use this PC's 100.x address so your Muse reaches it over your private network instead.",
+            ));
+            if let Some(ip) = self.tailscale_ip.clone() {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    status_dot(ui, GREEN);
+                    ui.label(body(&format!("Tailscale detected: {ip}")));
+                    if secondary_button(ui, "Use this address").clicked() {
                         self.bind_input = format!("{ip}:8765");
                     }
                 });
             }
-            ui.add_space(10.0);
+            ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.bind_input)
                         .font(egui::TextStyle::Monospace)
                         .desired_width(220.0),
                 );
-                if ui.button("Save address").clicked() {
+                if secondary_button(ui, "Save address").clicked() {
                     match validate_bind(&self.bind_input) {
                         Ok(addr) => {
                             self.config.bind = addr.to_string();
@@ -898,7 +1241,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(
-                        "⚠ 0.0.0.0 exposes the bridge to your whole local network. Use your Tailscale 100.x address instead.",
+                        "0.0.0.0 exposes the bridge to your whole local network. Use your Tailscale 100.x address instead.",
                     )
                     .color(RED),
                 );
@@ -906,20 +1249,43 @@ impl App {
         });
 
         card(ui, |ui| {
-            ui.label(
-                egui::RichText::new("About")
-                    .size(17.0)
-                    .strong()
-                    .color(egui::Color32::WHITE),
-            );
-            ui.add_space(6.0);
-            muted(
-                ui,
-                &format!("Muse Codex v{} — read-only", env!("CARGO_PKG_VERSION")),
-            );
-            muted(ui, &format!("Config: {}", self.config_path.display()));
-            muted(ui, "Open source: github.com/Sniper865/Muse-Codex");
+            card_title(ui, "About");
+            ui.label(muted_text(&format!(
+                "Muse Codex v{} — read-only",
+                env!("CARGO_PKG_VERSION")
+            )));
+            ui.label(muted_text(&format!(
+                "Config: {}",
+                self.config_path.display()
+            )));
+            ui.label(muted_text("Open source: github.com/Sniper865/Muse-Codex"));
         });
+        self.message_line(ui);
+    }
+}
+
+fn step_badge(ui: &mut egui::Ui, number: &str) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 13.0, ACCENT_SOFT);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        number,
+        egui::FontId::proportional(14.0),
+        ACCENT,
+    );
+    ui.add_space(4.0);
+}
+
+impl TunnelState {
+    /// Cheap clone for matching in the UI without holding a borrow.
+    fn clone_shallow(&self) -> TunnelState {
+        match self {
+            TunnelState::Off => TunnelState::Off,
+            TunnelState::Connecting => TunnelState::Connecting,
+            TunnelState::Active(url) => TunnelState::Active(url.clone()),
+            TunnelState::Failed(e) => TunnelState::Failed(e.clone()),
+        }
     }
 }
 
@@ -930,64 +1296,72 @@ impl eframe::App for App {
         self.refresh_activity();
         ui.ctx().request_repaint_after(Duration::from_millis(500));
 
+        if self.needs_setup() {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG)
+                        .inner_margin(egui::Margin::same(28)),
+                )
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.set_max_width(560.0);
+                            self.setup_page(ui);
+                        });
+                    });
+                });
+            return;
+        }
+
         egui::Panel::left("sidebar")
             .resizable(false)
-            .default_size(210.0)
+            .default_size(232.0)
             .frame(
                 egui::Frame::new()
                     .fill(SIDEBAR)
                     .inner_margin(egui::Margin::same(16)),
             )
             .show(ui, |ui| {
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new("Muse Codex")
-                        .size(20.0)
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                );
-                muted(ui, &format!("v{}", env!("CARGO_PKG_VERSION")));
-                ui.add_space(24.0);
-                for (page, label) in [
-                    (Page::Status, "●  Home"),
-                    (Page::Folders, "📁  Folders"),
-                    (Page::Activity, "≡  Activity"),
-                    (Page::Settings, "⚙  Settings"),
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    let (rect, _) =
+                        ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
+                    draw_mark(ui.painter(), rect.center(), 12.0);
+                    ui.label(serif("Muse Codex", 19.0));
+                });
+                ui.add_space(26.0);
+                for (page, icon, label) in [
+                    (Page::Status, Icon::Home, "Home"),
+                    (Page::Folders, Icon::Folder, "Folders"),
+                    (Page::Activity, Icon::Activity, "Activity"),
+                    (Page::Settings, Icon::Settings, "Settings"),
                 ] {
-                    let selected = self.page == page;
-                    let text = egui::RichText::new(label).size(15.0).color(if selected {
-                        egui::Color32::WHITE
-                    } else {
-                        MUTED
-                    });
-                    if ui
-                        .add_sized(
-                            [178.0, 36.0],
-                            egui::Button::new(text)
-                                .fill(if selected {
-                                    CARD
-                                } else {
-                                    egui::Color32::TRANSPARENT
-                                })
-                                .corner_radius(9.0),
-                        )
-                        .clicked()
-                    {
+                    if nav_item(ui, icon, label, self.page == page) {
                         self.page = page;
                     }
                     ui.add_space(4.0);
                 }
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    let (dot, text) = match &self.state {
-                        ServerState::Running if self.paused => (AMBER, "Paused"),
-                        ServerState::Running => (GREEN, "Listening"),
-                        ServerState::Waiting => (AMBER, "Waiting"),
-                        ServerState::Stopped => (MUTED, "Stopped"),
-                        ServerState::Failed(_) => (RED, "Error"),
+                    ui.add_space(6.0);
+                    ui.label(muted_text(&format!("v{}", env!("CARGO_PKG_VERSION"))));
+                    ui.add_space(8.0);
+                    let (dot, text) = match &self.tunnel_state {
+                        TunnelState::Active(_) if self.paused => (AMBER, "Paused"),
+                        TunnelState::Active(_) => (GREEN, "Connected"),
+                        TunnelState::Connecting => (AMBER, "Connecting"),
+                        TunnelState::Failed(_) => (RED, "Connection failed"),
+                        TunnelState::Off => match &self.state {
+                            ServerState::Running if self.paused => (AMBER, "Paused"),
+                            ServerState::Running => (GREEN, "Ready"),
+                            ServerState::Waiting => (AMBER, "Waiting"),
+                            ServerState::Stopped => (MUTED, "Stopped"),
+                            ServerState::Failed(_) => (RED, "Error"),
+                        },
                     };
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("●").color(dot));
-                        muted(ui, text);
+                        status_dot(ui, dot);
+                        ui.label(muted_text(text));
                     });
                 });
             });
@@ -996,23 +1370,16 @@ impl eframe::App for App {
             .frame(
                 egui::Frame::new()
                     .fill(BG)
-                    .inner_margin(egui::Margin::same(28)),
+                    .inner_margin(egui::Margin::same(32)),
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.set_max_width(760.0);
+                    ui.set_max_width(780.0);
                     match self.page {
                         Page::Status => self.status_page(ui),
                         Page::Folders => self.folders_page(ui),
                         Page::Activity => self.activity_page(ui),
                         Page::Settings => self.settings_page(ui),
-                    }
-                    if let Some((text, is_error)) = &self.message {
-                        ui.label(egui::RichText::new(text).size(14.0).color(if *is_error {
-                            RED
-                        } else {
-                            GREEN
-                        }));
                     }
                 });
             });
@@ -1024,28 +1391,111 @@ impl eframe::App for App {
     }
 }
 
+fn nav_item(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 10.0, SELECTED);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 10.0, egui::Color32::from_rgb(0xE7, 0xE3, 0xD7));
+    }
+    let color = if selected { INK } else { MUTED };
+    let icon_rect = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 22.0, rect.center().y),
+        egui::vec2(19.0, 19.0),
+    );
+    draw_icon(painter, icon_rect, icon, color);
+    painter.text(
+        egui::pos2(rect.left() + 44.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(15.0),
+        color,
+    );
+    response.clicked()
+}
+
+/// Segoe UI for body text and Georgia for display titles, loaded from the
+/// fonts Windows already ships; egui's bundled fonts remain as fallback.
+fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    let fonts_dir = std::env::var("SystemRoot")
+        .map(|root| PathBuf::from(root).join("Fonts"))
+        .unwrap_or_else(|_| PathBuf::from("C:\\Windows\\Fonts"));
+    let mut load = |name: &str, file: &str| -> bool {
+        match std::fs::read(fonts_dir.join(file)) {
+            Ok(bytes) => {
+                fonts.font_data.insert(
+                    name.to_owned(),
+                    std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+                );
+                true
+            }
+            Err(_) => false,
+        }
+    };
+    if load("segoe-ui", "segoeui.ttf") {
+        fonts
+            .families
+            .entry(egui::FontFamily::Proportional)
+            .or_default()
+            .insert(0, "segoe-ui".to_owned());
+    }
+    let mut serif_family: Vec<String> = Vec::new();
+    if load("georgia", "georgia.ttf") {
+        serif_family.push("georgia".to_owned());
+    }
+    if let Some(proportional) = fonts.families.get(&egui::FontFamily::Proportional) {
+        serif_family.extend(proportional.iter().cloned());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("serif".into()), serif_family);
+    ctx.set_fonts(fonts);
+}
+
 pub fn run(config: Config, config_path: PathBuf, first_run: bool) -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Muse Codex")
-            .with_inner_size([1080.0, 720.0])
-            .with_min_inner_size([860.0, 560.0]),
+            .with_inner_size([1100.0, 740.0])
+            .with_min_inner_size([880.0, 580.0]),
         ..Default::default()
     };
     eframe::run_native(
         "Muse Codex",
         options,
         Box::new(move |cc| {
+            install_fonts(&cc.egui_ctx);
             let mut style = (*cc.egui_ctx.global_style()).clone();
-            style.visuals = egui::Visuals::dark();
+            style.visuals = egui::Visuals::light();
             style.visuals.panel_fill = BG;
             style.visuals.window_fill = BG;
-            style.visuals.widgets.noninteractive.corner_radius = 9.0.into();
-            style.visuals.widgets.inactive.corner_radius = 9.0.into();
-            style.visuals.widgets.hovered.corner_radius = 9.0.into();
-            style.visuals.widgets.active.corner_radius = 9.0.into();
+            style.visuals.extreme_bg_color = CARD;
+            style.visuals.faint_bg_color = SIDEBAR;
+            style.visuals.override_text_color = Some(INK);
+            style.visuals.hyperlink_color = ACCENT;
+            style.visuals.selection.bg_fill = ACCENT_SOFT;
+            style.visuals.selection.stroke = egui::Stroke::new(1.0, ACCENT);
+            for widget in [
+                &mut style.visuals.widgets.noninteractive,
+                &mut style.visuals.widgets.inactive,
+                &mut style.visuals.widgets.hovered,
+                &mut style.visuals.widgets.active,
+                &mut style.visuals.widgets.open,
+            ] {
+                widget.corner_radius = 10.0.into();
+                widget.fg_stroke = egui::Stroke::new(1.0, INK);
+            }
+            style.visuals.widgets.inactive.bg_fill = CARD;
+            style.visuals.widgets.inactive.weak_bg_fill = CARD;
+            style.visuals.widgets.hovered.bg_fill = BG;
+            style.visuals.widgets.hovered.weak_bg_fill = BG;
+            style.visuals.widgets.active.bg_fill = ACCENT_SOFT;
+            style.visuals.widgets.active.weak_bg_fill = ACCENT_SOFT;
             style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-            style.spacing.button_padding = egui::vec2(14.0, 8.0);
+            style.spacing.button_padding = egui::vec2(16.0, 8.0);
             cc.egui_ctx.set_global_style(style);
             Ok(Box::new(App::new(config, config_path, first_run)))
         }),

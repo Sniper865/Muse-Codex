@@ -1,14 +1,20 @@
 //! Muse Codex core: configuration, path safety, audit log and HTTP API.
 //!
-//! v0.1.x is intentionally read-only. There is no write, delete or execute
-//! endpoint. See `docs/ARCHITECTURE.md` for the v0.2 design.
+//! Architecture: the brain (your Muse) lives in the cloud and decides;
+//! the hands (this app) execute locally on the PC, so work that can be
+//! done in one local pass — tree walks, text search, batch reads — is a
+//! single request instead of a round trip per file over the tunnel.
+//!
+//! Still intentionally read-only: no write, delete or execute endpoint.
+//! Those arrive with in-window approval (v0.3 writing, v0.4 commands).
+//! See `docs/ARCHITECTURE.md`.
 
 use anyhow::{Context, Result};
 use axum::{
     extract::{ConnectInfo, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use serde::{Deserialize, Serialize};
@@ -19,7 +25,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:8765";
@@ -307,15 +313,29 @@ impl AuthLimiter {
     }
 }
 
-/// Client IP for rate limiting. Behind the Cloudflare tunnel every socket
-/// peer is 127.0.0.1, so prefer Cloudflare's CF-Connecting-IP header when
-/// present; otherwise use the socket peer.
+/// Client IP for rate limiting.
+///
+/// Behind the localhost.run tunnel every socket peer is 127.0.0.1, and
+/// localhost.run injects `X-Forwarded-For` (documented, on by default).
+/// That header is only trusted when the socket peer is loopback — i.e.
+/// the request really arrived through the local tunnel endpoint or from
+/// this machine — and only its LAST entry is used, because that is the
+/// one the tunnel appended; anything a remote client put in the header
+/// itself sits earlier in the list and cannot impersonate another IP to
+/// dodge (or trigger) the block. Direct connections (e.g. Tailscale)
+/// ignore the header entirely and use the socket peer.
 pub fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
-    headers
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<IpAddr>().ok())
-        .unwrap_or_else(|| peer.ip())
+    if peer.ip().is_loopback() {
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.rsplit(',').next())
+            .and_then(|v| v.trim().parse::<IpAddr>().ok())
+        {
+            return ip;
+        }
+    }
+    peer.ip()
 }
 
 #[derive(Clone)]
@@ -324,6 +344,35 @@ pub struct AppState {
     pub state_path: PathBuf,
     pub audit_log: PathBuf,
     pub auth_limiter: Arc<Mutex<AuthLimiter>>,
+    pub listing_cache: Arc<Mutex<ListingCache>>,
+}
+
+/// Short-lived cache of directory listings, keyed by directory and
+/// validated against the directory's modification time plus a 5 second
+/// TTL. Creating, deleting or renaming an entry changes the directory
+/// mtime and invalidates immediately; the TTL bounds how stale entry
+/// sizes can be after an in-place file edit.
+#[derive(Default)]
+pub struct ListingCache {
+    entries: HashMap<PathBuf, (SystemTime, Instant, serde_json::Value)>,
+}
+
+impl ListingCache {
+    pub fn get(&self, dir: &Path, mtime: SystemTime) -> Option<serde_json::Value> {
+        let (cached_mtime, cached_at, value) = self.entries.get(dir)?;
+        if *cached_mtime == mtime && cached_at.elapsed() < Duration::from_secs(5) {
+            Some(value.clone())
+        } else {
+            None
+        }
+    }
+
+    pub fn put(&mut self, dir: PathBuf, mtime: SystemTime, value: serde_json::Value) {
+        if self.entries.len() > 512 {
+            self.entries.clear();
+        }
+        self.entries.insert(dir, (mtime, Instant::now(), value));
+    }
 }
 
 impl AppState {
@@ -334,6 +383,7 @@ impl AppState {
             state_path: state_path_for(config_path),
             audit_log,
             auth_limiter: Arc::new(Mutex::new(AuthLimiter::default())),
+            listing_cache: Arc::new(Mutex::new(ListingCache::default())),
         }
     }
     pub fn is_paused(&self) -> bool {
@@ -475,6 +525,7 @@ async fn status(
         "paused": state.is_paused(),
         "allowed_roots": state.config.canonical_roots(),
         "max_read_bytes": state.config.max_read_bytes,
+        "capabilities": ["list", "read", "tree", "search", "read_many"],
     }))
     .into_response()
 }
@@ -538,6 +589,13 @@ async fn list(
         state.audit("list", &q.path, "not_a_directory");
         return err(StatusCode::BAD_REQUEST, "path is not a directory").into_response();
     }
+    let dir_mtime = std::fs::metadata(&dir)
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH);
+    if let Some(cached) = state.listing_cache.lock().unwrap().get(&dir, dir_mtime) {
+        state.audit("list", &q.path, "ok_cached");
+        return Json(serde_json::json!({ "path": dir, "entries": cached })).into_response();
+    }
     let mut entries = Vec::new();
     match std::fs::read_dir(&dir) {
         Ok(rd) => {
@@ -557,6 +615,11 @@ async fn list(
         }
     }
     entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    state.listing_cache.lock().unwrap().put(
+        dir.clone(),
+        dir_mtime,
+        serde_json::Value::Array(entries.clone()),
+    );
     state.audit("list", &q.path, "ok");
     Json(serde_json::json!({ "path": dir, "entries": entries })).into_response()
 }
@@ -610,12 +673,298 @@ async fn read_file(
     }
 }
 
+// ---- Local batch work ---------------------------------------------------
+// The brain decides in the cloud; these endpoints let the PC do the heavy
+// lifting in one pass instead of a tunnel round trip per file. Same
+// token, pause, allow-list and audit rules as list/read, with hard caps.
+
+pub const MAX_TREE_DEPTH: usize = 6;
+pub const MAX_TREE_ENTRIES: usize = 2000;
+pub const MAX_SEARCH_RESULTS: usize = 500;
+pub const MAX_SEARCH_FILES: usize = 10_000;
+pub const MAX_BATCH_FILES: usize = 50;
+pub const MAX_BATCH_TOTAL_BYTES: u64 = 8 * 1024 * 1024;
+
+fn modified_secs(meta: &std::fs::Metadata) -> Option<u64> {
+    meta.modified()
+        .ok()?
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs())
+}
+
+/// Walk `root` (already resolved inside the allow-list) breadth-first,
+/// never following symlinked directories, so a link cannot smuggle the
+/// walk outside the allow-list. Returns (path, depth) for every entry
+/// under root, capped at `cap` entries; second value flags truncation.
+fn walk(root: &Path, max_depth: usize, cap: usize) -> (Vec<(PathBuf, usize)>, bool) {
+    let mut out: Vec<(PathBuf, usize)> = Vec::new();
+    let mut queue: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut truncated = false;
+    while let Some((dir, depth)) = queue.pop() {
+        if depth >= max_depth {
+            continue;
+        }
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for child in children {
+            if out.len() >= cap {
+                truncated = true;
+                return (out, truncated);
+            }
+            let is_real_dir = std::fs::symlink_metadata(&child)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false);
+            out.push((child.clone(), depth + 1));
+            if is_real_dir {
+                queue.push((child, depth + 1));
+            }
+        }
+    }
+    (out, truncated)
+}
+
+#[derive(Deserialize)]
+struct TreeQuery {
+    path: String,
+    depth: Option<usize>,
+}
+
+/// Summarized folder tree in one request: names, sizes, dates.
+async fn tree(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<TreeQuery>,
+) -> impl IntoResponse {
+    if let Some(r) = guard(&state, &headers, peer, "tree", &q.path) {
+        return r;
+    }
+    let dir = match resolve_or_error(&state, "tree", &q.path) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if !dir.is_dir() {
+        state.audit("tree", &q.path, "not_a_directory");
+        return err(StatusCode::BAD_REQUEST, "path is not a directory").into_response();
+    }
+    let depth = q.depth.unwrap_or(3).clamp(1, MAX_TREE_DEPTH);
+    let (paths, truncated) = walk(&dir, depth, MAX_TREE_ENTRIES);
+    let entries: Vec<serde_json::Value> = paths
+        .iter()
+        .map(|(path, level)| {
+            let meta = std::fs::symlink_metadata(path).ok();
+            serde_json::json!({
+                "path": path,
+                "name": path.file_name().map(|n| n.to_string_lossy().to_string()),
+                "depth": level,
+                "is_dir": meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
+                "size": meta.as_ref().map(|m| m.len()),
+                "modified": meta.as_ref().and_then(modified_secs),
+            })
+        })
+        .collect();
+    state.audit("tree", &q.path, "ok");
+    Json(serde_json::json!({
+        "path": dir,
+        "depth": depth,
+        "entries": entries,
+        "truncated": truncated,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    path: String,
+    q: String,
+    max_results: Option<usize>,
+    case_sensitive: Option<bool>,
+}
+
+/// Literal text search across an authorized folder, done locally.
+/// Skips `.git`, binary files and files over max_read_bytes.
+async fn search(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Query(q): Query<SearchQuery>,
+) -> impl IntoResponse {
+    if let Some(r) = guard(&state, &headers, peer, "search", &q.path) {
+        return r;
+    }
+    if q.q.is_empty() || q.q.len() > 256 {
+        return err(StatusCode::BAD_REQUEST, "q must be 1-256 characters").into_response();
+    }
+    let dir = match resolve_or_error(&state, "search", &q.path) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if !dir.is_dir() {
+        state.audit("search", &q.path, "not_a_directory");
+        return err(StatusCode::BAD_REQUEST, "path is not a directory").into_response();
+    }
+    let max_results = q.max_results.unwrap_or(100).clamp(1, MAX_SEARCH_RESULTS);
+    let case_sensitive = q.case_sensitive.unwrap_or(false);
+    let needle = if case_sensitive {
+        q.q.clone()
+    } else {
+        q.q.to_lowercase()
+    };
+    let (paths, walk_truncated) = walk(&dir, MAX_TREE_DEPTH, MAX_SEARCH_FILES);
+    let mut matches: Vec<serde_json::Value> = Vec::new();
+    let mut files_scanned = 0usize;
+    let mut truncated = walk_truncated;
+    'outer: for (path, _) in &paths {
+        if path.components().any(|c| c.as_os_str() == ".git") {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > state.config.max_read_bytes {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        if bytes.contains(&0) {
+            continue; // binary
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        files_scanned += 1;
+        for (i, line) in text.lines().enumerate() {
+            let haystack = if case_sensitive {
+                line.to_string()
+            } else {
+                line.to_lowercase()
+            };
+            if haystack.contains(&needle) {
+                if matches.len() >= max_results {
+                    truncated = true;
+                    break 'outer;
+                }
+                matches.push(serde_json::json!({
+                    "path": path,
+                    "line": i + 1,
+                    "text": line.trim().chars().take(300).collect::<String>(),
+                }));
+            }
+        }
+    }
+    state.audit("search", &q.path, "ok");
+    Json(serde_json::json!({
+        "path": dir,
+        "query": q.q,
+        "matches": matches,
+        "files_scanned": files_scanned,
+        "truncated": truncated,
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct ReadManyRequest {
+    paths: Vec<String>,
+}
+
+/// Read several files in one request. Each file is checked against the
+/// allow-list and size cap individually; failures are per-file results,
+/// not a failed request. Every file is audited.
+async fn read_many(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<ReadManyRequest>,
+) -> impl IntoResponse {
+    if let Some(r) = guard(&state, &headers, peer, "read_many", "") {
+        return r;
+    }
+    if req.paths.is_empty() || req.paths.len() > MAX_BATCH_FILES {
+        return err(StatusCode::BAD_REQUEST, "paths must contain 1-50 entries").into_response();
+    }
+    let roots = state.config.canonical_roots();
+    let mut results: Vec<serde_json::Value> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for requested in &req.paths {
+        let file = match resolve_allowed(requested, &roots) {
+            Ok(p) => p,
+            Err(e) => {
+                let (result, msg) = match e {
+                    PathError::Relative => ("relative_path", "path must be absolute"),
+                    PathError::NotFound => ("not_found", "path not found"),
+                    PathError::OutsideAllowList => {
+                        ("outside_allowlist", "path is outside the allowed folders")
+                    }
+                };
+                state.audit("read_many", requested, result);
+                results.push(serde_json::json!({
+                    "path": requested, "ok": false, "error": msg,
+                }));
+                continue;
+            }
+        };
+        let size = std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0);
+        if !file.is_file() {
+            state.audit("read_many", requested, "not_a_file");
+            results.push(serde_json::json!({
+                "path": requested, "ok": false, "error": "path is not a file",
+            }));
+            continue;
+        }
+        if size > state.config.max_read_bytes {
+            state.audit("read_many", requested, "too_large");
+            results.push(serde_json::json!({
+                "path": requested, "ok": false, "error": "file exceeds max_read_bytes",
+            }));
+            continue;
+        }
+        if total_bytes + size > MAX_BATCH_TOTAL_BYTES {
+            state.audit("read_many", requested, "batch_too_large");
+            results.push(serde_json::json!({
+                "path": requested, "ok": false, "error": "batch total size limit reached",
+            }));
+            continue;
+        }
+        match std::fs::read(&file).map(String::from_utf8) {
+            Ok(Ok(content)) => {
+                total_bytes += size;
+                state.audit("read_many", requested, "ok");
+                results.push(serde_json::json!({
+                    "path": file, "ok": true, "size": size, "content": content,
+                }));
+            }
+            Ok(Err(_)) => {
+                state.audit("read_many", requested, "binary");
+                results.push(serde_json::json!({
+                    "path": requested, "ok": false, "error": "file is not valid UTF-8 text",
+                }));
+            }
+            Err(_) => {
+                state.audit("read_many", requested, "io_error");
+                results.push(serde_json::json!({
+                    "path": requested, "ok": false, "error": "cannot read file",
+                }));
+            }
+        }
+    }
+    Json(serde_json::json!({ "results": results })).into_response()
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/v1/status", get(status))
         .route("/v1/list", get(list))
         .route("/v1/read", get(read_file))
+        .route("/v1/tree", get(tree))
+        .route("/v1/search", get(search))
+        .route("/v1/read-many", post(read_many))
         .with_state(state)
 }
 
@@ -767,14 +1116,38 @@ mod tests {
     }
 
     #[test]
-    fn client_ip_prefers_cloudflare_header() {
+    fn client_ip_trusts_forwarded_for_only_from_loopback() {
         let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
         let mut headers = HeaderMap::new();
         assert_eq!(client_ip(&headers, peer).to_string(), "127.0.0.1");
-        headers.insert("cf-connecting-ip", "198.51.100.9".parse().unwrap());
+        headers.insert("x-forwarded-for", "198.51.100.9".parse().unwrap());
         assert_eq!(client_ip(&headers, peer).to_string(), "198.51.100.9");
-        headers.insert("cf-connecting-ip", "garbage".parse().unwrap());
+        // A client-supplied entry sits before the one the tunnel appends;
+        // only the last entry counts, so it cannot be spoofed.
+        headers.insert(
+            "x-forwarded-for",
+            "203.0.113.66, 198.51.100.9".parse().unwrap(),
+        );
+        assert_eq!(client_ip(&headers, peer).to_string(), "198.51.100.9");
+        headers.insert("x-forwarded-for", "garbage".parse().unwrap());
         assert_eq!(client_ip(&headers, peer).to_string(), "127.0.0.1");
+        // Direct (non-loopback) peers cannot use the header at all.
+        let direct: SocketAddr = "100.64.0.7:5000".parse().unwrap();
+        headers.insert("x-forwarded-for", "198.51.100.9".parse().unwrap());
+        assert_eq!(client_ip(&headers, direct).to_string(), "100.64.0.7");
+    }
+
+    #[test]
+    fn listing_cache_invalidates_on_mtime_change() {
+        let mut cache = ListingCache::default();
+        let dir = PathBuf::from("/some/dir");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1000);
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(2000);
+        assert!(cache.get(&dir, t0).is_none());
+        cache.put(dir.clone(), t0, serde_json::json!([{"name": "a.txt"}]));
+        assert!(cache.get(&dir, t0).is_some());
+        // Directory changed (file created/renamed): stale entry refused.
+        assert!(cache.get(&dir, t1).is_none());
     }
 
     #[test]
