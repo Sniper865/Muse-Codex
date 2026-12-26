@@ -1,6 +1,6 @@
 # Muse Codex configuration example.
 # You normally never edit this by hand: just open musecodex.exe and the
-# interface creates musecodex.toml next to the app and guides the setup.
+# interface creates it in %AppData%\MuseCodex and guides the setup.
 bind = "127.0.0.1:8765"   # Keep 127.0.0.1: Connect publishes it privately via tailscale serve
 # as https://<this-pc>.<your-tailnet>.ts.net. Never 0.0.0.0.
 token = "replace-with-a-long-random-token"
@@ -8,3 +8,8 @@ allowed_roots = []        # Absolute paths only, e.g. ["C:\\Users\\you\\Document
 max_read_bytes = 1048576
 paused = false
 audit_log = "musecodex-audit.jsonl"
+# Permissions: "ask" (approve every change), "rules" (ask unless an
+# always-allow rule matches), "full" (automatic, no confirmation).
+# Allow-list, backups, trash, audit and pause apply in every mode.
+permission_mode = "ask"
+always_allow = []         # e.g. [{ kind = "edit", root = "C:\\Users\\you\\Project" }]

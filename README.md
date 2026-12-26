@@ -16,10 +16,49 @@ batch file reads happen in one pass on your machine instead of a round
 trip per file, so it feels fast.
 
 Written in Rust as a single lightweight binary with a warm, clean window:
-connection status, your folders as cards, a log of what your Muse has read,
-and settings. Setup is two steps: choose a folder, press Connect. The current version is **read-only by design**: no writing, no deleting, no
-executing. Write support with in-window approval is planned for v0.4, and
-command execution with per-command approval for v0.5 (see Roadmap).
+connection status, your projects, a built-in editor with syntax
+highlighting and tabs, approvals with visual diffs, a live activity log,
+and settings. Setup is two steps: choose a folder, press Connect.
+Writing happens **only with your permission** (see Permissions below);
+command execution with per-command approval arrives in v0.5.
+
+## Install and updates
+
+Download **`MuseCodex-win-Setup.exe`** from
+[Releases](https://github.com/Sniper865/Muse-Codex/releases) and run it: it
+installs per user in `%LocalAppData%\MuseCodex`, no admin prompt. On
+startup the app checks GitHub Releases for a newer version and shows a
+banner in the window; it downloads and restarts **only when you press
+"Update now"** — never silently. Updates are delta packages when
+possible. Your config, token, proposals, backups, trash and audit log
+live in `%AppData%\MuseCodex`, outside the install folder, so updates
+never touch them; a config left next to the old portable `.exe` is
+migrated there automatically, token and folders preserved. A portable
+Windows zip is still published for anyone who prefers it (it does not
+self-update).
+
+## Permissions
+
+Like Claude Code, you choose how much your Muse may do on its own —
+globally and per project:
+
+1. **Ask every time** (default): every write, edit and delete arrives as
+   a proposal with a visual diff in **Approvals**. Approve, Deny, or
+   "Always allow this".
+2. **Always-allow rules**: actions you marked "Always allow this" (that
+   kind of change, in that project) apply without asking; everything
+   else still asks. Rules are listed and revocable in Settings.
+3. **Full approval**: your Muse writes, edits and deletes automatically,
+   with no confirmation. The window shows a permanent red indicator and
+   a Pause button while it is on.
+
+In **every** mode: only allow-listed folders can be touched (full
+approval never jumps the allow-list), every modification keeps an
+automatic backup first, deletes go to the app trash instead of being
+unlinked, everything is written to the audit log, Pause stops access
+instantly, and applied changes can be undone from the change history.
+The permission system is built to cover commands too when they arrive
+in v0.5.
 
 > Formerly **MuseBridge**, renamed to **Muse Codex** in v0.2.0. Your old
 > `musebridge.toml` is migrated automatically, token and folders preserved.
@@ -53,10 +92,11 @@ for 15 minutes) and logged, without recording the attempted token.
    In the Tailscale admin console, **DNS** page, make sure **MagicDNS** and
    **HTTPS Certificates** are enabled — that is what gives your PC its
    private `https://<your-pc>.<your-tailnet>.ts.net` name.
-2. Download the Windows zip from
-   [Releases](https://github.com/Sniper865/Muse-Codex/releases) and extract it.
-3. **Open `musecodex.exe`**. On first run it creates `musecodex.toml` next to
-   the app, with a fresh random token, and opens the window.
+2. Download **`MuseCodex-win-Setup.exe`** from
+   [Releases](https://github.com/Sniper865/Muse-Codex/releases) and run it
+   (per-user install, no admin prompt), or use the portable zip.
+3. **Open Muse Codex**. On first run it creates its config in
+   `%AppData%\MuseCodex` with a fresh random token, and opens the window.
 4. Choose a folder your Muse may see.
 5. Press **Connect your Muse**. The app checks Tailscale, turns on
    `tailscale serve` for the bridge, and shows your private address,
@@ -108,7 +148,7 @@ curl -H "Authorization: Bearer <your-token>" \
   "http://127.0.0.1:8765/v1/list?path=/home/you/Documents"
 ```
 
-## API (v0.2, read-only)
+## API (v0.4)
 
 | Endpoint | Auth | Description |
 |---|---|---|
@@ -119,6 +159,10 @@ curl -H "Authorization: Bearer <your-token>" \
 | `GET /v1/tree?path=<abs path>&depth=3` | yes | Summarized folder tree with sizes and dates, one request |
 | `GET /v1/search?path=<abs path>&q=<text>` | yes | Literal text search done locally across the folder |
 | `POST /v1/read-many` `{"paths":[...]}` | yes | Read up to 50 files in one request, per-file results |
+| `POST /v1/write` `{"path":...,"content":...}` | yes | Propose writing a file; applied only per your permission mode |
+| `POST /v1/edit` `{"path":...,"old_text":...,"new_text":...}` | yes | Propose an exact-once text replacement, with diff |
+| `POST /v1/delete` `{"path":...}` | yes | Propose deleting a file (to the app trash when approved) |
+| `GET /v1/proposals` | yes | Proposal history and statuses |
 
 Paths must be absolute. Relative paths, paths outside the allow-list, and
 oversized or binary files are rejected.
@@ -128,9 +172,10 @@ oversized or binary files are rejected.
 - **v0.3 — Tailscale first** (this release): private https MagicDNS address
   via `tailscale serve`, clear setup states, public tunnel demoted to a
   secondary option.
-- **v0.4 — writing with approval**: your Muse proposes a change, you see
-  the diff in the window and approve or deny it. Automatic backup before
-  every modification; deletes go to a Muse Codex trash, never unlink.
+- **v0.4 — editor, projects, permissions, installer** (this release):
+  built-in editor, project management, Claude-Code-style permission
+  modes (ask / always-allow rules / full approval), diffs, change
+  history with undo, Velopack Setup.exe and in-app updates.
 - **v0.5 — commands with approval**: your Muse proposes a command, you
   approve it in the window before anything runs, with output shown and
   logged.
@@ -150,10 +195,30 @@ La arquitectura es **cerebro en la nube, manos en tu PC**: tu Muse decide y
 Muse Codex trabaja localmente (árbol de carpetas, búsqueda de texto y lectura
 de varios archivos en una sola petición), así va rápido. Ventana cálida y clara
 con estado de conexión, tus carpetas, registro de lo que ha leído y ajustes;
-el setup son dos pasos: elegir carpeta y pulsar Connect. La versión actual es
-de solo lectura; la escritura con aprobación en la ventana llegará en la v0.4
-y los comandos con aprobación en la v0.5, que es donde la velocidad local se
-nota de verdad.
+el setup son dos pasos: elegir carpeta y pulsar Connect. La v0.4 trae editor interno con resaltado y pestañas, gestión de
+proyectos, permisos estilo Claude Code y instalador con actualizaciones.
+
+Instalación y actualizaciones: descarga **`MuseCodex-win-Setup.exe`** de
+Releases y ejecútalo; instala por usuario en `%LocalAppData%\MuseCodex`,
+sin pedir administrador. Al arrancar, la app comprueba si hay versión
+nueva en GitHub Releases y te avisa en la ventana; solo descarga y
+reinicia cuando pulsas «Update now», nunca en silencio. Tu configuración,
+token, propuestas, copias de seguridad, papelera y registro viven en
+`%AppData%\MuseCodex`, fuera de la carpeta de instalación, así que las
+actualizaciones no los tocan; la configuración del antiguo `.exe`
+portable se migra sola conservando token y carpetas.
+
+Permisos, como en Claude Code, globales y por proyecto: **preguntar
+siempre** (cada escritura, edición y borrado llega como propuesta con
+diff visual a Approvals: aprobar, denegar o «permitir siempre esto»);
+**reglas de permitir siempre** por tipo de acción y carpeta, revocables
+en Settings; y **aprobación total**, donde tu Muse hace todo automático
+sin confirmación, con indicador rojo permanente y botón de pausa siempre
+a mano. En todos los modos se mantienen la lista blanca de carpetas (la
+aprobación total nunca la salta), copia de seguridad automática antes de
+escribir, papelera propia para borrados, auditoría completa, pausa
+global e historial de cambios con deshacer. Los comandos llegarán en la
+v0.5 sobre este mismo sistema de permisos.
 
 Uso paso a paso:
 
@@ -162,8 +227,10 @@ Uso paso a paso:
    cuando te lo pida. En la consola de administración de Tailscale, página
    **DNS**, activa **MagicDNS** y **HTTPS Certificates**: eso le da a tu PC
    su nombre privado `https://<tu-pc>.<tu-tailnet>.ts.net`.
-2. Descarga el ZIP de Windows, descomprímelo y abre `musecodex.exe`. La
-   primera vez crea la configuración junto a la app con un token nuevo.
+2. Descarga **`MuseCodex-win-Setup.exe`** de Releases y ejecútalo
+   (instalación por usuario, sin administrador), o usa el ZIP portable.
+   La primera vez crea la configuración en `%AppData%\MuseCodex` con un
+   token nuevo.
 3. Elige una carpeta que tu Muse pueda ver.
 4. Pulsa **Connect your Muse**. La app comprueba Tailscale, activa
    `tailscale serve` para el puente y te muestra tu dirección privada
@@ -190,8 +257,7 @@ que ya trae Windows y te da una dirección pública temporal
 `https://….lhr.life`. Esa dirección queda en internet protegida por el
 token, cambia en cada arranque y muere al desconectar; además puede fallar
 en redes que bloquean el SSH saliente. Por eso Tailscale es la vía
-recomendada. La escritura con aprobación llegará en la v0.4 y los comandos
-con aprobación en la v0.5. Antes se llamaba MuseBridge; tu configuración
+recomendada. Los comandos con aprobación llegarán en la v0.5. Antes se llamaba MuseBridge; tu configuración
 anterior se migra sola. Proyecto comunitario, sin afiliación con Meta ni
 OpenAI.
 

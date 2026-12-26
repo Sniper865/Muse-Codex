@@ -1,8 +1,8 @@
 [package]
 name = "musecodex"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
-description = "A small, secure, read-only bridge that lets your personal Muse reach folders on your own PC over your private Tailscale network."
+description = "A small, secure bridge with editor, projects and write-with-approval that lets your personal Muse reach folders on your own PC over your private Tailscale network."
 license = "MIT"
 repository = "https://github.com/Sniper865/Muse-Codex"
 
@@ -16,6 +16,8 @@ axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4.6", features = ["derive"] }
 arboard = { version = "3.7", default-features = false }
+egui_code_editor = "0.5"
+velopack = "1.2"
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 if-addrs = "0.14"
 rand = "0.9"
