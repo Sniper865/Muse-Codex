@@ -20,6 +20,17 @@
 //! key localhost.run presents (TOFU, like a first manual ssh), and every
 //! later connection verifies against that pinned key; a changed key
 //! fails instead of silently connecting to an impostor.
+//!
+//! Isolation from the user's own SSH setup (v0.2.3): `-F none` tells
+//! OpenSSH to read no configuration files at all, neither the user's
+//! `~/.ssh/config` nor the system-wide one. Without it, a user config
+//! with loose permissions kills the tunnel before it starts ("Bad owner
+//! or permissions on .../.ssh/config"), even though the tunnel needs
+//! nothing from that file. `GlobalKnownHostsFile=none` and
+//! `IdentityAgent=none` close the other doors to the user's SSH files
+//! and agent; the only SSH state the tunnel touches is its own
+//! known-hosts file. Everything the tunnel needs is passed explicitly
+//! on the command line, so `nokey@localhost.run` is unaffected.
 
 use std::path::{Path, PathBuf};
 
@@ -56,11 +67,15 @@ pub fn find_ssh() -> Option<PathBuf> {
 /// the security-relevant options.
 pub fn ssh_args(port: u16, known_hosts: &Path) -> Vec<String> {
     vec![
-        "-T".into(), // no pseudo-terminal; we only read its output
+        "-F".into(),
+        "none".into(), // read no config files: not ~/.ssh/config, not the system one
+        "-T".into(),   // no pseudo-terminal; we only read its output
         "-o".into(),
         "StrictHostKeyChecking=accept-new".into(),
         "-o".into(),
         format!("UserKnownHostsFile={}", known_hosts.display()),
+        "-o".into(),
+        "GlobalKnownHostsFile=none".into(), // only our own known-hosts file
         "-o".into(),
         "BatchMode=yes".into(), // never prompt; fail instead of hanging
         "-o".into(),
@@ -73,8 +88,11 @@ pub fn ssh_args(port: u16, known_hosts: &Path) -> Vec<String> {
         "ServerAliveCountMax=3".into(),
         // Offer no identity files: `nokey` needs none, and the user's own
         // keys must not be presented to a third-party tunnel service.
+        // IdentityAgent=none also keeps the user's ssh-agent out of it.
         "-o".into(),
         "IdentitiesOnly=yes".into(),
+        "-o".into(),
+        "IdentityAgent=none".into(),
         "-R".into(),
         format!("80:127.0.0.1:{port}"),
         "nokey@localhost.run".into(),
@@ -137,6 +155,38 @@ pub fn parse_tunnel_url(line: &str) -> Option<String> {
     None
 }
 
+/// A plain-language hint for recognisable ssh failures, shown under the
+/// raw last line so the user is not left decoding OpenSSH. Returns None
+/// when the line is not one we know how to explain.
+pub fn error_hint(line: &str) -> Option<&'static str> {
+    let line = line.to_ascii_lowercase();
+    if line.contains("bad owner or permissions") || line.contains("bad permissions") {
+        // Should be impossible since v0.2.3 (-F none), but if some other
+        // SSH file still trips it, say whose problem it is not.
+        Some("An SSH file on this PC has permissions OpenSSH rejects. Muse Codex does not need it; updating Muse Codex should avoid it entirely.")
+    } else if line.contains("host key verification failed")
+        || line.contains("remote host identification has changed")
+    {
+        Some("localhost.run presented a different host key than the one pinned on first connect. If you did not expect that, do not retry blindly; deleting musecodex-known_hosts next to the app resets the pin.")
+    } else if line.contains("could not resolve hostname")
+        || line.contains("name or service not known")
+    {
+        Some("This PC could not resolve localhost.run. Check the internet connection and DNS, then try again.")
+    } else if line.contains("connection timed out")
+        || line.contains("connection refused")
+        || line.contains("network is unreachable")
+        || line.contains("connection reset")
+    {
+        Some("The connection to localhost.run did not get through. A firewall, antivirus or network filter may be blocking outbound SSH (port 22).")
+    } else if line.contains("permission denied") {
+        Some("localhost.run refused the anonymous login. The free tunnel service may be down or rate-limiting; wait a bit and try again.")
+    } else if line.contains("remote port forwarding failed") || line.contains("forwarding failed") {
+        Some("localhost.run accepted the connection but refused the tunnel. The free service may be full; wait a bit and try again.")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,5 +236,24 @@ mod tests {
         assert!(joined.contains("nokey@localhost.run"));
         assert!(joined.ends_with("--output json"));
         assert!(!joined.contains("StrictHostKeyChecking=no"));
+        // v0.2.3: fully isolated from the user's own SSH setup, so a
+        // ~/.ssh/config with loose permissions cannot kill the tunnel.
+        assert!(joined.starts_with("-F none "));
+        assert!(joined.contains("GlobalKnownHostsFile=none"));
+        assert!(joined.contains("IdentityAgent=none"));
+        assert!(joined.contains("IdentitiesOnly=yes"));
+    }
+
+    #[test]
+    fn error_hints_cover_known_ssh_failures() {
+        assert!(error_hint("Bad owner or permissions on C:\\Users\\danie/.ssh/config").is_some());
+        assert!(error_hint("Host key verification failed.").is_some());
+        assert!(error_hint("ssh: Could not resolve hostname localhost.run").is_some());
+        assert!(
+            error_hint("connect to host localhost.run port 22: Connection timed out").is_some()
+        );
+        assert!(error_hint("Permission denied (publickey).").is_some());
+        assert!(error_hint("Error: remote port forwarding failed for listen port 80").is_some());
+        assert_eq!(error_hint("something entirely new"), None);
     }
 }

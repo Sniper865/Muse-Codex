@@ -589,7 +589,12 @@ impl App {
             match handle.child.try_wait() {
                 Ok(Some(status)) => {
                     failure = Some(match &handle.last_log {
-                        Some(line) => format!("The tunnel stopped ({status}): {line}"),
+                        Some(line) => match crate::tunnel::error_hint(line) {
+                            Some(hint) => {
+                                format!("The tunnel stopped ({status}): {line}\n{hint}")
+                            }
+                            None => format!("The tunnel stopped ({status}): {line}"),
+                        },
                         None => format!(
                             "The tunnel stopped ({status}). Turn it on again to get a new address."
                         ),
