@@ -1,6 +1,6 @@
 [package]
 name = "musebridge"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "A small, secure, read-only bridge that lets your personal Muse reach folders on your own PC over your private Tailscale network."
 license = "MIT"
