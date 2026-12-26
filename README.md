@@ -1,55 +1,63 @@
-# MuseBridge
+# Muse Codex
 
-A small, fast, native bridge that lets **your own personal Muse** read folders
-on **your own PC** through your private [Tailscale](https://tailscale.com)
-network — without exposing anything to the internet.
+**Your Muse, at home on your PC.**
 
-Written in Rust as a single binary with a clean terminal UI. v0.1.x is
-**read-only by design**: no writing, no deleting, no executing.
+Muse Codex is a small native desktop app that gives your own personal Muse
+hands on your computer — the folders and projects you authorize, over your
+private [Tailscale](https://tailscale.com) network, with nothing exposed to
+the internet. It is the same Muse you already talk to, with your memory and
+your chats; Muse Codex is simply its home on your PC.
+
+Written in Rust as a single lightweight binary with a clean dark window:
+connection status, your folders as cards, a log of what your Muse has read,
+and settings. v0.2.0 is **read-only by design**: no writing, no deleting, no
+executing. Write support with in-window approval is planned for v0.3, and
+command execution with per-command approval for v0.4 (see Roadmap).
+
+> Formerly **MuseBridge**, renamed to **Muse Codex** in v0.2.0. Your old
+> `musebridge.toml` is migrated automatically, token and folders preserved.
+> Community project, not affiliated with Meta or OpenAI.
 
 ## Why
 
-The official Muse desktop app is not available everywhere yet. MuseBridge is
+The official Muse desktop app is not available everywhere yet. Muse Codex is
 a community bridge for the gap: your Muse runs in Meta's cloud, your files
 live on your PC, and Tailscale provides the private, encrypted path between
-them. MuseBridge is the small, auditable program on your PC that decides
+them. Muse Codex is the small, auditable program on your PC that decides
 exactly what can be read.
 
 ## Security model in one paragraph
 
-MuseBridge only listens where you tell it (default `127.0.0.1`; for Tailscale,
-your machine's `100.x` tailnet address — never `0.0.0.0`). Every request
-except a minimal `GET /health` needs a bearer token. Only folders in your
-`allowed_roots` allow-list can be read; paths are canonicalized, so `..`
-traversal and symlinks escaping the allow-list are rejected. You can pause
-access instantly from the TUI (`p` key). Every operation is appended to a
-JSONL audit log that never contains tokens or file contents.
+Muse Codex only listens where you tell it (default `127.0.0.1`; for Tailscale,
+your machine's `100.x` tailnet address — never `0.0.0.0`, and the app warns
+you if you try). Every request except a minimal `GET /health` needs a bearer
+token. Only folders in your allow-list can be read; paths are canonicalized,
+so `..` traversal and symlinks escaping the allow-list are rejected. You can
+pause access instantly from the window. Every operation is appended to an
+audit log that never contains tokens or file contents.
 
 ## Quick start (no terminal needed)
 
 1. Download the zip for your platform from
-   [Releases](https://github.com/Sniper865/Muse-Bridge/releases) and extract it.
-2. **Open `musebridge.exe`** (Windows) or `./musebridge` (Linux).
-   On first run it creates `musebridge.toml` next to the app, with a fresh
-   random token, and opens the interface.
-3. In the interface, press **`a`** and paste a folder path your Muse may
-   read, then Enter. The server starts automatically.
-4. Press **`c`** to copy the token shown on screen and give it to your Muse.
-5. For Tailscale, press **`b`** and set the listen address to this PC's
-   `100.x` tailnet address (keep `127.0.0.1:8765` for local testing).
-
-Keys: `a` add folder · `d` remove folder · `↑/↓` select · `b` listen
-address · `c` copy token · `t` new token · `s` start/stop server ·
-`p` pause/resume access · `q` quit.
+   [Releases](https://github.com/Sniper865/Muse-Codex/releases) and extract it.
+2. **Open `musecodex.exe`** (Windows) or `./musecodex` (Linux). On first run
+   it creates `musecodex.toml` next to the app, with a fresh random token,
+   and opens the window.
+3. Copy your token from the Home screen and give it to your Muse.
+4. In **Folders**, choose a folder your Muse may see. The bridge starts
+   automatically.
+5. In **Settings**, if Tailscale is detected the app offers your `100.x`
+   address with one click, so your Muse can reach the bridge over your
+   private network.
 
 ### Advanced (optional)
 
 ```sh
 cargo build --release
-./target/release/musebridge init     # create config + token only
-./target/release/musebridge serve    # server only, no interface
-./target/release/musebridge tui      # interface (same as no arguments)
-./target/release/musebridge status
+./target/release/musecodex init     # create config + token only
+./target/release/musecodex serve    # server only, no window
+./target/release/musecodex gui      # window (same as no arguments)
+./target/release/musecodex status
 ```
 
 Test it locally:
@@ -60,7 +68,7 @@ curl -H "Authorization: Bearer <your-token>" \
   "http://127.0.0.1:8765/v1/list?path=/home/you/Documents"
 ```
 
-## API (v0.1, read-only)
+## API (v0.2, read-only)
 
 | Endpoint | Auth | Description |
 |---|---|---|
@@ -74,9 +82,13 @@ oversized or binary files are rejected.
 
 ## Roadmap
 
-- **v0.2**: write support with per-change approval in the TUI, automatic
-  backups before every modification, and delete-to-trash.
-- Later: Windows service / tray mode, signed releases.
+- **v0.3 — writing with approval**: your Muse proposes a change, you see
+  the diff in the window and approve or deny it. Automatic backup before
+  every modification; deletes go to a Muse Codex trash, never unlink.
+- **v0.4 — commands with approval**: your Muse proposes a command, you
+  approve it in the window before anything runs, with output shown and
+  logged.
+- Later: tray mode, signed releases.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and
 threat model, [SECURITY.md](SECURITY.md) for reporting issues, and
@@ -84,16 +96,20 @@ threat model, [SECURITY.md](SECURITY.md) for reporting issues, and
 
 ## Español
 
-MuseBridge es un puente pequeño y seguro, escrito en Rust, para que tu Muse
-personal pueda leer carpetas de tu propio PC a través de tu red privada de
-Tailscale, sin exponer nada a internet. La v0.1.x es de solo lectura: lista
-blanca de carpetas, token obligatorio, pausa instantánea desde la interfaz de
-terminal y registro de auditoría de cada operación.
+Muse Codex es la casa de tu Muse personal en tu PC: una app nativa y ligera,
+escrita en Rust, para que tu Muse —el mismo de siempre, con tu memoria y tus
+chats— pueda ver las carpetas y proyectos que tú autorices, a través de tu
+red privada de Tailscale y sin exponer nada a internet. Ventana oscura con
+estado de conexión, tus carpetas, registro de lo que ha leído y ajustes. La
+v0.2.0 es de solo lectura; la escritura con aprobación en la ventana llegará
+en la v0.3 y los comandos con aprobación en la v0.4.
 
 Uso: descarga el ZIP de tu plataforma, descomprímelo y abre
-`musebridge.exe`. La primera vez crea la configuración junto a la app con un
-token nuevo y abre la interfaz: pulsa `a` para añadir una carpeta, `c` para
-copiar el token y dáselo a tu Muse. Sin terminal ni comandos.
+`musecodex.exe`. La primera vez crea la configuración junto a la app con un
+token nuevo: cópialo y dáselo a tu Muse, elige una carpeta y el puente
+arranca solo. Sin terminal ni comandos. Antes se llamaba MuseBridge; tu
+configuración anterior se migra sola. Proyecto comunitario, sin afiliación
+con Meta ni OpenAI.
 
 ## License
 
