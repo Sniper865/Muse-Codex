@@ -13,8 +13,9 @@ vulnerability). Include steps to reproduce and the version affected.
 
 In scope: allow-list escapes (traversal, symlinks, case sensitivity on
 Windows), token handling, audit-log leaks, pause bypass, bind-address
-mistakes, permission-mode bypasses (writing without the approval the
-mode requires, or outside the allow-list in full-approval mode).
+mistakes, permission-mode bypasses (writing or running a command
+without the approval the mode requires, or outside the allow-list in
+full-approval mode), chat-inbox leaks.
 
 Out of scope: attacks that already require local access to the PC or the
 config file (whoever can read `musecodex.toml` already has the token), and
@@ -28,5 +29,6 @@ Tailscale account compromise.
 - Treat the token like a password; rotate with `musecodex init --force`.
 - Pause access from the window when you do not need it.
 - Permission modes: "ask every time" is the default. Full approval makes
-  writes/edits/deletes automatic inside the allow-list; backups, trash,
-  audit and Pause still apply, but only enable it if you mean it.
+  writes/edits/deletes and commands automatic inside the allow-list;
+  backups, trash, audit and Pause still apply, but only enable it if you
+  mean it. Commands run with your normal Windows privileges.

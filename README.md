@@ -16,11 +16,23 @@ batch file reads happen in one pass on your machine instead of a round
 trip per file, so it feels fast.
 
 Written in Rust as a single lightweight binary with a warm, clean window:
-connection status, your projects, a built-in editor with syntax
-highlighting and tabs, approvals with visual diffs, a live activity log,
-and settings. Setup is two steps: choose a folder, press Connect.
-Writing happens **only with your permission** (see Permissions below);
-command execution with per-command approval arrives in v0.5.
+connection status, an in-app **chat** to give your Muse orders, your
+projects, a built-in editor with syntax highlighting and tabs, approvals
+with visual diffs, a live activity log, and settings. Setup is two steps:
+choose a folder, press Connect. Writing and running commands happen
+**only with your permission** (see Permissions below).
+
+## Chat: giving orders from the app
+
+Your Muse lives in the cloud, so the app cannot call it directly — the
+**Chat** page is an order inbox instead. You write in the app ("create a
+project called MiJuego and a README"), the message is stored locally in
+`%AppData%\MuseCodex\chats.json` with a Pending state, and your Muse
+reads pending orders over your Tailscale connection (`GET /v1/inbox`),
+marks them In progress / Done, does the work under your permission
+settings, and answers back into the same chat (`POST /v1/reply`). You
+can keep several chats, create new ones and delete old ones; replies and
+order states appear in the window as they arrive.
 
 ## Install and updates
 
@@ -57,8 +69,12 @@ approval never jumps the allow-list), every modification keeps an
 automatic backup first, deletes go to the app trash instead of being
 unlinked, everything is written to the audit log, Pause stops access
 instantly, and applied changes can be undone from the change history.
-The permission system is built to cover commands too when they arrive
-in v0.5.
+Commands use the same system: your Muse proposes the exact command and
+working folder, you approve it in Approvals (or it runs automatically
+under always-allow rules / full approval), it runs locally with a
+timeout, and its output and exit code are captured, shown in the change
+history and written to the audit log. The working folder must stay
+inside the allow-list in every mode.
 
 > Formerly **MuseBridge**, renamed to **Muse Codex** in v0.2.0. Your old
 > `musebridge.toml` is migrated automatically, token and folders preserved.
@@ -148,7 +164,7 @@ curl -H "Authorization: Bearer <your-token>" \
   "http://127.0.0.1:8765/v1/list?path=/home/you/Documents"
 ```
 
-## API (v0.4)
+## API (v0.5)
 
 | Endpoint | Auth | Description |
 |---|---|---|
@@ -163,6 +179,10 @@ curl -H "Authorization: Bearer <your-token>" \
 | `POST /v1/edit` `{"path":...,"old_text":...,"new_text":...}` | yes | Propose an exact-once text replacement, with diff |
 | `POST /v1/delete` `{"path":...}` | yes | Propose deleting a file (to the app trash when approved) |
 | `GET /v1/proposals` | yes | Proposal history and statuses |
+| `POST /v1/command` `{"command":...,"cwd":...}` | yes | Propose running a command in an allowed folder; output captured on approval |
+| `GET /v1/inbox` | yes | Pending and in-progress chat orders from the window |
+| `POST /v1/inbox/ack` `{"message_id":...,"status":"in_progress"}` | yes | Mark a chat order in progress or done |
+| `POST /v1/reply` `{"chat_id":...,"text":...}` | yes | Answer into the in-app chat (marks the order done with `in_reply_to`) |
 
 Paths must be absolute. Relative paths, paths outside the allow-list, and
 oversized or binary files are rejected.
@@ -176,9 +196,10 @@ oversized or binary files are rejected.
   built-in editor, project management, Claude-Code-style permission
   modes (ask / always-allow rules / full approval), diffs, change
   history with undo, Velopack Setup.exe and in-app updates.
-- **v0.5 — commands with approval**: your Muse proposes a command, you
-  approve it in the window before anything runs, with output shown and
-  logged.
+- **v0.5 — chat inbox, commands, better icons** (this release): give
+  orders from inside the app and get answers there, create projects and
+  files from the window, commands with approval and captured output,
+  Phosphor icon set.
 - Later: tray mode, signed releases.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and
@@ -195,8 +216,18 @@ La arquitectura es **cerebro en la nube, manos en tu PC**: tu Muse decide y
 Muse Codex trabaja localmente (árbol de carpetas, búsqueda de texto y lectura
 de varios archivos en una sola petición), así va rápido. Ventana cálida y clara
 con estado de conexión, tus carpetas, registro de lo que ha leído y ajustes;
-el setup son dos pasos: elegir carpeta y pulsar Connect. La v0.4 trae editor interno con resaltado y pestañas, gestión de
-proyectos, permisos estilo Claude Code y instalador con actualizaciones.
+el setup son dos pasos: elegir carpeta y pulsar Connect. La v0.5 trae
+**chat interno** para dar órdenes a tu Muse desde la app, editor con
+resaltado y pestañas, gestión de proyectos, permisos estilo Claude Code,
+comandos con aprobación e instalador con actualizaciones.
+
+Chat: tu Muse vive en la nube y la app no puede llamarlo directamente,
+así que la página **Chat** es un buzón de órdenes. Escribes en la app
+(«crea un proyecto llamado MiJuego y un README»), el mensaje se guarda
+en tu PC como pendiente, tu Muse lo lee por Tailscale, lo marca en
+curso/hecho, hace el trabajo según tus permisos y responde en el mismo
+chat. Puedes crear chats nuevos, borrarlos y ver el estado de cada
+orden.
 
 Instalación y actualizaciones: descarga **`MuseCodex-win-Setup.exe`** de
 Releases y ejecútalo; instala por usuario en `%LocalAppData%\MuseCodex`,
@@ -217,8 +248,11 @@ sin confirmación, con indicador rojo permanente y botón de pausa siempre
 a mano. En todos los modos se mantienen la lista blanca de carpetas (la
 aprobación total nunca la salta), copia de seguridad automática antes de
 escribir, papelera propia para borrados, auditoría completa, pausa
-global e historial de cambios con deshacer. Los comandos llegarán en la
-v0.5 sobre este mismo sistema de permisos.
+global e historial de cambios con deshacer. Los comandos usan el mismo
+sistema: tu Muse propone el comando exacto y la carpeta, tú lo
+apruebas en Approvals (o se ejecuta automático con reglas/aprobación
+total), corre en tu PC con tiempo límite y su salida queda capturada,
+visible en el historial y registrada en la auditoría.
 
 Uso paso a paso:
 
@@ -257,7 +291,7 @@ que ya trae Windows y te da una dirección pública temporal
 `https://….lhr.life`. Esa dirección queda en internet protegida por el
 token, cambia en cada arranque y muere al desconectar; además puede fallar
 en redes que bloquean el SSH saliente. Por eso Tailscale es la vía
-recomendada. Los comandos con aprobación llegarán en la v0.5. Antes se llamaba MuseBridge; tu configuración
+recomendada. Antes se llamaba MuseBridge; tu configuración
 anterior se migra sola. Proyecto comunitario, sin afiliación con Meta ni
 OpenAI.
 

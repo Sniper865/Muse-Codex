@@ -793,6 +793,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui-phosphor"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "966e90c503befb165ac15d297a7b1ae6efdd57af6bed43aae1063d00eb15dd2c"
+dependencies = [
+ "egui",
+]
+
+[[package]]
 name = "egui-wgpu"
 version = "0.38.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1818,7 +1827,7 @@ dependencies = [
 
 [[package]]
 name = "musecodex"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1826,6 +1835,7 @@ dependencies = [
  "chrono",
  "clap",
  "eframe",
+ "egui-phosphor",
  "egui_code_editor",
  "if-addrs",
  "rand 0.9.5",
