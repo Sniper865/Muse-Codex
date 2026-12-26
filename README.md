@@ -4,13 +4,13 @@
 
 Muse Codex is a small native desktop app that gives your own personal Muse
 hands on your computer — the folders and projects you authorize, over your
-private [Tailscale](https://tailscale.com) network, with nothing exposed to
-the internet. It is the same Muse you already talk to, with your memory and
+private [Tailscale](https://tailscale.com) network — or, if you don't want
+Tailscale, through the built-in outbound tunnel (see below). It is the same Muse you already talk to, with your memory and
 your chats; Muse Codex is simply its home on your PC.
 
 Written in Rust as a single lightweight binary with a clean dark window:
 connection status, your folders as cards, a log of what your Muse has read,
-and settings. v0.2.0 is **read-only by design**: no writing, no deleting, no
+and settings. The current version is **read-only by design**: no writing, no deleting, no
 executing. Write support with in-window approval is planned for v0.3, and
 command execution with per-command approval for v0.4 (see Roadmap).
 
@@ -22,8 +22,8 @@ command execution with per-command approval for v0.4 (see Roadmap).
 
 The official Muse desktop app is not available everywhere yet. Muse Codex is
 a community bridge for the gap: your Muse runs in Meta's cloud, your files
-live on your PC, and Tailscale provides the private, encrypted path between
-them. Muse Codex is the small, auditable program on your PC that decides
+live on your PC, and either Tailscale or the built-in tunnel provides the
+path between them. Muse Codex is the small, auditable program on your PC that decides
 exactly what can be read.
 
 ## Security model in one paragraph
@@ -34,7 +34,9 @@ you if you try). Every request except a minimal `GET /health` needs a bearer
 token. Only folders in your allow-list can be read; paths are canonicalized,
 so `..` traversal and symlinks escaping the allow-list are rejected. You can
 pause access instantly from the window. Every operation is appended to an
-audit log that never contains tokens or file contents.
+audit log that never contains tokens or file contents. Failed token
+attempts are rate-limited per IP (10 failures in 5 minutes blocks that IP
+for 15 minutes) and logged, without recording the attempted token.
 
 ## Quick start (no terminal needed)
 
@@ -46,9 +48,20 @@ audit log that never contains tokens or file contents.
 3. Copy your token from the Home screen and give it to your Muse.
 4. In **Folders**, choose a folder your Muse may see. The bridge starts
    automatically.
-5. In **Settings**, if Tailscale is detected the app offers your `100.x`
-   address with one click, so your Muse can reach the bridge over your
-   private network.
+5. Connect your Muse, two ways:
+   - **Built-in tunnel (no Tailscale, no ports to open):** on the Home
+     screen, **Connect your Muse → Turn on tunnel**. The app downloads the
+     official Cloudflare tunnel client once (checksum-verified, see
+     [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)) and shows a temporary
+     public `https://….trycloudflare.com` address. Give that address and
+     your token to your Muse. Be aware: the address is on the internet,
+     protected by your token and the failed-attempt rate limit; it changes
+     every time you turn the tunnel on and stops working when you turn it
+     off or close the app.
+   - **Tailscale (more private):** in **Settings**, if Tailscale is
+     detected the app offers your `100.x` address with one click, so your
+     Muse reaches the bridge over your private network and nothing is
+     exposed to the internet.
 
 ### Advanced (optional)
 
@@ -99,15 +112,22 @@ threat model, [SECURITY.md](SECURITY.md) for reporting issues, and
 Muse Codex es la casa de tu Muse personal en tu PC: una app nativa y ligera,
 escrita en Rust, para que tu Muse —el mismo de siempre, con tu memoria y tus
 chats— pueda ver las carpetas y proyectos que tú autorices, a través de tu
-red privada de Tailscale y sin exponer nada a internet. Ventana oscura con
+red privada de Tailscale o, si no quieres Tailscale, el túnel saliente integrado. Ventana oscura con
 estado de conexión, tus carpetas, registro de lo que ha leído y ajustes. La
-v0.2.0 es de solo lectura; la escritura con aprobación en la ventana llegará
+La versión actual es de solo lectura; la escritura con aprobación en la ventana llegará
 en la v0.3 y los comandos con aprobación en la v0.4.
 
-Uso: descarga el ZIP de tu plataforma, descomprímelo y abre
+Uso: descarga el ZIP de Windows, descomprímelo y abre
 `musecodex.exe`. La primera vez crea la configuración junto a la app con un
 token nuevo: cópialo y dáselo a tu Muse, elige una carpeta y el puente
-arranca solo. Sin terminal ni comandos. Antes se llamaba MuseBridge; tu
+arranca solo. Sin terminal ni comandos.
+
+Sin Tailscale: en la pantalla principal, **Connect your Muse → Turn on
+tunnel** activa el túnel integrado y te da una dirección pública temporal
+`https://….trycloudflare.com` para pasársela a tu Muse junto al token. La
+dirección queda en internet protegida por el token (con límite de intentos
+fallidos), cambia en cada arranque y deja de funcionar al apagar el túnel o
+cerrar la app. Tailscale sigue siendo la opción más privada. Antes se llamaba MuseBridge; tu
 configuración anterior se migra sola. Proyecto comunitario, sin afiliación
 con Meta ni OpenAI.
 

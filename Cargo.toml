@@ -1,6 +1,6 @@
 [package]
 name = "musecodex"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "A small, secure, read-only bridge that lets your personal Muse reach folders on your own PC over your private Tailscale network."
 license = "MIT"
@@ -15,12 +15,14 @@ anyhow = "1"
 axum = "0.8"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 clap = { version = "4.6", features = ["derive"] }
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+arboard = { version = "3.7", default-features = false }
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 if-addrs = "0.14"
 rand = "0.9"
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "fs", "signal", "time"] }
 toml = "0.8"
 tower = { version = "0.5", features = ["util"] }
