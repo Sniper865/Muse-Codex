@@ -1,22 +1,35 @@
 # Muse Codex architecture
 
+## Brain in the cloud, hands on the PC
+
+Your Muse — the brain — lives in Meta's cloud: it decides what to look at
+and what to do, with your memory and your chats. Muse Codex — the hands —
+runs locally on your PC and does the heavy lifting there, so work is fast:
+one request can walk a whole folder tree, search text across a project or
+read fifty files in a single local pass, instead of a tunnel round trip
+per file. The brain sends intent and gets back results; the files never
+leave the PC except the exact contents your Muse asked to read.
+
 ## Flow
 
 ```
-Your Muse (Meta cloud)
-    |  HTTPS/HTTP over your private tailnet, Bearer token
+Your Muse (Meta cloud)  <- the brain: decides
+    |  HTTPS, Bearer token
     v
-Tailscale (WireGuard, your devices only)
+Tunnel (localhost.run over SSH) or your private Tailscale network
     |
     v
-Muse Codex on your PC (single Rust binary)
+Muse Codex on your PC (single Rust binary)  <- the hands: execute locally
     |  allow-list check + canonicalization + audit log
     v
 Folders you authorized in allowed_roots
 ```
 
-Nothing listens on the public internet. The only network path in is your own
-Tailscale network, and the only folders reachable are the ones you listed.
+The bridge itself only listens on 127.0.0.1 (or your Tailscale 100.x
+address). The optional built-in tunnel publishes a temporary public
+address protected by the token and a per-IP failed-attempt rate limit;
+Tailscale keeps everything private. Either way, the only folders
+reachable are the ones you listed.
 
 ## Components
 
@@ -25,7 +38,12 @@ Tailscale network, and the only folders reachable are the ones you listed.
   settings. It manages the server lifecycle in-process and writes a small
   shared state file (`musecodex.state.json`) that the server checks on every
   request, so pausing is instant and needs no restart.
-- `serve` — axum HTTP JSON API on tokio. Read-only endpoints only.
+- `serve` — axum HTTP JSON API on tokio. Read-only endpoints only,
+  including local batch work: `GET /v1/tree` (summarized folder tree with
+  sizes and dates), `GET /v1/search` (literal text search done locally)
+  and `POST /v1/read-many` (up to 50 files per request). All capped,
+  allow-listed and audited like the single-file endpoints. Directory
+  listings are cached briefly, invalidated by directory mtime.
 - `init` — creates the config with a random 32-byte token (0600 on Unix).
 - `status` — prints the effective configuration (never the token).
 
@@ -46,7 +64,7 @@ records the token or file contents. Rejected attempts are logged too.
 
 | Threat | Mitigation |
 |---|---|
-| Internet attacker | No public listener; Tailscale-only bind |
+| Internet attacker | Bridge binds 127.0.0.1/Tailscale only; optional tunnel address is token-protected with per-IP brute-force lockout |
 | Other tailnet device | Bearer token required on every data endpoint |
 | Path traversal / symlink escape | Canonicalization + allow-list prefix check |
 | Token leak via logs | Token never logged; config 0600 on Unix |
