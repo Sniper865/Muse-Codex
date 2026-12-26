@@ -1,0 +1,7 @@
+# MuseBridge configuration example. Copy to musebridge.toml or run `musebridge init`.
+bind = "127.0.0.1:8765"   # For Tailscale: this machine's 100.x address. Never 0.0.0.0.
+token = "replace-with-a-long-random-token"
+allowed_roots = []        # Absolute paths only, e.g. ["C:\\Users\\you\\Documents"]
+max_read_bytes = 1048576
+paused = false
+audit_log = "musebridge-audit.jsonl"
