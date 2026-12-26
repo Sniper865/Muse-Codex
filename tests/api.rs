@@ -2,7 +2,7 @@ use axum::{
     body::Body,
     http::{Request, StatusCode},
 };
-use musebridge::{router, AppState, Config};
+use musecodex::{router, AppState, Config};
 use std::path::PathBuf;
 use tower::ServiceExt;
 
@@ -16,7 +16,7 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let base = std::env::temp_dir().join(format!(
-        "musebridge-test-{}-{}",
+        "musecodex-test-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -46,7 +46,7 @@ fn app(fx: &Fixture, paused: bool, max_read: u64) -> axum::Router {
         paused,
         audit_log: fx._dir.join("audit.jsonl"),
     };
-    router(AppState::new(config, &fx._dir.join("musebridge.toml")))
+    router(AppState::new(config, &fx._dir.join("musecodex.toml")))
 }
 
 async fn get(app: axum::Router, uri: &str, token: Option<&str>) -> StatusCode {
