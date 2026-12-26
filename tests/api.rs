@@ -57,6 +57,7 @@ fn app(fx: &Fixture, paused: bool, max_read: u64) -> axum::Router {
         start_with_windows: false,
         start_minimized: false,
         theme: "dark".into(),
+        email_notify: Default::default(),
     };
     router(AppState::new(config, &fx._dir.join("musecodex.toml")))
 }
@@ -331,6 +332,7 @@ fn app_mode(fx: &Fixture, mode: &str, rules: Vec<musecodex::AllowRule>) -> axum:
         start_with_windows: false,
         start_minimized: false,
         theme: "dark".into(),
+        email_notify: Default::default(),
     };
     router(AppState::new(config, &fx._dir.join("musecodex.toml")))
 }
@@ -353,6 +355,7 @@ fn config_for(fx: &Fixture) -> Config {
         start_with_windows: false,
         start_minimized: false,
         theme: "dark".into(),
+        email_notify: Default::default(),
     }
 }
 
