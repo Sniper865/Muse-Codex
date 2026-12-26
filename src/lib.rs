@@ -71,6 +71,39 @@ pub struct Config {
     /// Per-project permission mode override, keyed by project path.
     #[serde(default)]
     pub project_permission_modes: HashMap<String, String>,
+    /// Connect over Tailscale automatically when the app opens
+    /// (v0.6). On by default: pressing Connect is a first-time step.
+    #[serde(default = "default_true")]
+    pub auto_connect: bool,
+    /// The user pressed Disconnect: remember that choice and do not
+    /// auto-connect again until they press Connect themselves.
+    #[serde(default)]
+    pub user_disconnected: bool,
+    /// A connection has succeeded at least once. `None` means the
+    /// config predates v0.6, i.e. the user already connected with an
+    /// older version, so auto-connect applies right away; a fresh
+    /// config starts as `Some(false)` and the first Connect is manual.
+    #[serde(default)]
+    pub has_connected_once: Option<bool>,
+    /// Start Muse Codex when Windows starts (HKCU Run entry,
+    /// per user, no admin). Applied by the GUI.
+    #[serde(default)]
+    pub start_with_windows: bool,
+    /// When started with Windows, open minimized to the taskbar.
+    #[serde(default)]
+    pub start_minimized: bool,
+    /// Interface theme: "dark" (default, Claude-style) or "light"
+    /// (warm cream).
+    #[serde(default = "default_theme")]
+    pub theme: String,
+}
+
+fn default_theme() -> String {
+    "dark".into()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -118,7 +151,28 @@ impl Config {
             permission_mode: default_permission_mode(),
             always_allow: Vec::new(),
             project_permission_modes: HashMap::new(),
+            auto_connect: true,
+            user_disconnected: false,
+            has_connected_once: Some(false),
+            start_with_windows: false,
+            start_minimized: false,
+            theme: default_theme(),
         }
+    }
+
+    /// True once a connection has succeeded (or the config predates
+    /// v0.6, which implies the user connected with an older version).
+    pub fn connected_once(&self) -> bool {
+        self.has_connected_once.unwrap_or(true)
+    }
+
+    /// Auto-connect on open: setting on, user did not disconnect by
+    /// hand, first manual connection already done, folders chosen.
+    pub fn should_auto_connect(&self) -> bool {
+        self.auto_connect
+            && !self.user_disconnected
+            && self.connected_once()
+            && !self.canonical_roots().is_empty()
     }
 
     /// Save to TOML, preserving any unknown keys already in the file.
@@ -186,6 +240,26 @@ impl Config {
                     .collect(),
             ),
         );
+        table.insert(
+            "auto_connect".into(),
+            toml::Value::Boolean(self.auto_connect),
+        );
+        table.insert(
+            "user_disconnected".into(),
+            toml::Value::Boolean(self.user_disconnected),
+        );
+        if let Some(done) = self.has_connected_once {
+            table.insert("has_connected_once".into(), toml::Value::Boolean(done));
+        }
+        table.insert(
+            "start_with_windows".into(),
+            toml::Value::Boolean(self.start_with_windows),
+        );
+        table.insert(
+            "start_minimized".into(),
+            toml::Value::Boolean(self.start_minimized),
+        );
+        table.insert("theme".into(), toml::Value::String(self.theme.clone()));
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -1182,10 +1256,15 @@ fn save_proposals(path: &Path, proposals: &[Proposal]) -> Result<()> {
     Ok(())
 }
 
-/// Resolve a path that may not exist yet (new file): parent must exist
-/// inside the allow-list, the name must be a plain file name, and an
-/// existing target must not be a symlink escaping the allow-list.
+/// Resolve a path that may not exist yet (new file, possibly in
+/// folders that do not exist yet either — v0.6: writing to
+/// `Project\\new_folder\\file.txt` creates `new_folder` on approval
+/// instead of failing with 404). The deepest existing ancestor must
+/// canonicalize inside the allow-list (so symlinks cannot smuggle the
+/// path out), and every not-yet-existing component must be a plain
+/// name: no `..`, no `.`, no root or prefix tricks.
 pub fn resolve_writable(requested: &str, roots: &[PathBuf]) -> Result<PathBuf, PathError> {
+    use std::path::Component;
     let path = Path::new(requested);
     if !path.is_absolute() {
         return Err(PathError::Relative);
@@ -1193,13 +1272,42 @@ pub fn resolve_writable(requested: &str, roots: &[PathBuf]) -> Result<PathBuf, P
     if path.exists() {
         return resolve_allowed(requested, roots);
     }
-    let parent = path.parent().ok_or(PathError::Relative)?;
-    let name = path.file_name().ok_or(PathError::Relative)?;
-    let parent = std::fs::canonicalize(parent).map_err(|_| PathError::NotFound)?;
-    if !roots.iter().any(|r| parent.starts_with(r)) {
+    // Collect the trailing components that do not exist yet.
+    let mut missing: Vec<std::ffi::OsString> = Vec::new();
+    let mut ancestor = path;
+    while !ancestor.exists() {
+        match ancestor.file_name() {
+            Some(name) => {
+                missing.push(name.to_os_string());
+                ancestor = ancestor.parent().ok_or(PathError::Relative)?;
+            }
+            None => return Err(PathError::Relative),
+        }
+    }
+    // Every missing component must be a plain name (file_name already
+    // guarantees that for the tail, but a `..` in the middle would
+    // have been swallowed by exists() checks on some platforms, so
+    // verify the raw components too).
+    for component in path.components() {
+        if matches!(component, Component::ParentDir | Component::CurDir) {
+            // A `..` that stays inside is fine only when the whole
+            // path exists and canonicalizes inside (handled above);
+            // for a new path it could escape, so refuse it.
+            return Err(PathError::OutsideAllowList);
+        }
+    }
+    if !ancestor.is_dir() {
+        return Err(PathError::NotFound);
+    }
+    let canonical = std::fs::canonicalize(ancestor).map_err(|_| PathError::NotFound)?;
+    if !roots.iter().any(|r| canonical.starts_with(r)) {
         return Err(PathError::OutsideAllowList);
     }
-    Ok(parent.join(name))
+    let mut resolved = canonical;
+    for name in missing.iter().rev() {
+        resolved.push(name);
+    }
+    Ok(resolved)
 }
 
 /// Small line diff (LCS) for the approval window. Capped so a huge file

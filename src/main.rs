@@ -3,6 +3,8 @@
 // re-attach to the parent console so their output is still visible.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg_attr(not(windows), allow(dead_code))]
+mod autostart;
 mod gui;
 mod tailscale;
 mod tunnel;
@@ -23,6 +25,9 @@ struct Cli {
     /// Path to the config file (default: %AppData%\\MuseCodex\\musecodex.toml)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+    /// Open minimized to the taskbar (used by Start with Windows)
+    #[arg(long, global = true)]
+    minimized: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -103,7 +108,7 @@ async fn main() -> Result<()> {
         // folder is authorized. No terminal commands needed.
         None => {
             let (config, first_run) = ensure_config(&config_path)?;
-            gui::run(config, config_path, first_run)
+            gui::run(config, config_path, first_run, cli.minimized)
         }
         Some(Command::Init { force }) => cmd_init(&config_path, force),
         Some(Command::Status) => cmd_status(&config_path),
@@ -113,7 +118,7 @@ async fn main() -> Result<()> {
         }
         Some(Command::Gui) => {
             let (config, first_run) = ensure_config(&config_path)?;
-            gui::run(config, config_path, first_run)
+            gui::run(config, config_path, first_run, cli.minimized)
         }
     }
 }

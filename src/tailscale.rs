@@ -24,8 +24,10 @@
 //! can never sit in "Connecting…" permanently: it lands in a clear
 //! state with a next step instead.
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const DOWNLOAD_URL: &str = "https://tailscale.com/download/windows";
@@ -87,8 +89,29 @@ pub struct CliOutput {
     pub stderr: String,
 }
 
-/// Run the Tailscale CLI with a hard timeout. On timeout the process is
-/// killed and an error returned, so nothing can hang forever.
+/// The consent link `tailscale serve` prints when HTTPS Certificates
+/// are not enabled yet, e.g. "HTTPS is not enabled... visit
+/// https://login.tailscale.com/admin/dns ...". The CLI then waits
+/// instead of failing, so we watch the output while it runs and
+/// surface the link at once instead of killing it silently at the
+/// timeout (the v0.3.0 bug: 60s of Connecting, no link shown).
+pub fn consent_url_in(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let asks_consent = lower.contains("not enabled")
+        || lower.contains("enable https")
+        || lower.contains("https certificates")
+        || (lower.contains("certificate") && lower.contains("enable"));
+    if !asks_consent {
+        return None;
+    }
+    extract_https_url(text).or_else(|| Some(ADMIN_DNS_URL.to_string()))
+}
+
+/// Run the Tailscale CLI with a hard timeout. Output is drained by
+/// reader threads while the process runs (no pipe deadlock, and the
+/// HTTPS-consent link can be spotted the moment it is printed). On
+/// timeout the process is killed and an error returned, so nothing
+/// can hang forever.
 fn run_cli(exe: &std::path::Path, args: &[&str], timeout: Duration) -> Result<CliOutput, String> {
     let mut cmd = Command::new(exe);
     cmd.args(args)
@@ -104,20 +127,66 @@ fn run_cli(exe: &std::path::Path, args: &[&str], timeout: Duration) -> Result<Cl
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Could not run {}: {e}", exe.display()))?;
+    let drain = |stream: Option<Box<dyn Read + Send>>| {
+        let buf = Arc::new(Mutex::new(String::new()));
+        if let Some(mut stream) = stream {
+            let buf = Arc::clone(&buf);
+            std::thread::spawn(move || {
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.lock()
+                                .unwrap()
+                                .push_str(&String::from_utf8_lossy(&chunk[..n]));
+                        }
+                    }
+                }
+            });
+        }
+        buf
+    };
+    let stdout_buf = drain(
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
+    let stderr_buf = drain(
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+    );
+    // Only `serve --bg` can block on the HTTPS consent prompt.
+    let watch_consent = args.first() == Some(&"serve") && args.contains(&"--bg");
     let deadline = Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => {
-                let out = child
-                    .wait_with_output()
-                    .map_err(|e| format!("Tailscale CLI output failed: {e}"))?;
-                return Ok(CliOutput {
-                    success: out.status.success(),
-                    stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-                });
-            }
+            Ok(Some(status)) => break status,
             Ok(None) => {
+                if watch_consent {
+                    let seen = format!(
+                        "{} {}",
+                        stdout_buf.lock().unwrap(),
+                        stderr_buf.lock().unwrap()
+                    );
+                    if let Some(url) = consent_url_in(&seen) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        // Give the reader threads a beat to flush.
+                        std::thread::sleep(Duration::from_millis(50));
+                        return Ok(CliOutput {
+                            success: false,
+                            stdout: stdout_buf.lock().unwrap().clone(),
+                            stderr: format!(
+                                "{} HTTPS certificates are not enabled yet. Open {url} and enable HTTPS Certificates, then press Connect again.",
+                                stderr_buf.lock().unwrap().trim()
+                            ),
+                        });
+                    }
+                }
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
@@ -132,7 +201,16 @@ fn run_cli(exe: &std::path::Path, args: &[&str], timeout: Duration) -> Result<Cl
             }
             Err(e) => return Err(format!("Tailscale CLI failed: {e}")),
         }
-    }
+    };
+    // Readers finish when the pipes close; brief grace for the flush.
+    std::thread::sleep(Duration::from_millis(50));
+    let stdout = stdout_buf.lock().unwrap().clone();
+    let stderr = stderr_buf.lock().unwrap().clone();
+    Ok(CliOutput {
+        success: status.success(),
+        stdout,
+        stderr,
+    })
 }
 
 /// Parse `tailscale status --json`. BackendState is one of Running,
@@ -277,13 +355,28 @@ pub fn serve_url(dns_name: &str, https_port: u16) -> String {
     }
 }
 
-fn extract_https_url(text: &str) -> Option<String> {
-    let start = text.find("https://")?;
-    let rest = &text[start..];
-    let end = rest
-        .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
-        .unwrap_or(rest.len());
-    Some(rest[..end].trim_end_matches(['.', ',']).to_string())
+pub fn extract_https_url(text: &str) -> Option<String> {
+    // Prefer the Tailscale admin/login link when several URLs appear.
+    let mut first: Option<String> = None;
+    let mut rest = text;
+    while let Some(start) = rest.find("https://") {
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+            .unwrap_or(tail.len());
+        let url = tail[..end].trim_end_matches(['.', ',']).to_string();
+        if url.contains("login.tailscale.com") {
+            return Some(url);
+        }
+        if first.is_none() {
+            first = Some(url);
+        }
+        rest = &tail[end.min(tail.len())..];
+        if rest.is_empty() {
+            break;
+        }
+    }
+    first
 }
 
 /// Plain-language hint for recognisable serve failures.
@@ -522,6 +615,20 @@ mod tests {
         )
         .unwrap();
         assert!(hint.contains("HTTPS certificates are not enabled"));
+        assert!(hint.contains("https://login.tailscale.com/admin/dns"));
         assert!(serve_error_hint("something else").is_none());
+        // The consent link is spotted in live serve output, and the
+        // admin URL wins over any other link in the same text.
+        assert_eq!(
+            consent_url_in(
+                "To enable HTTPS, visit https://login.tailscale.com/admin/dns and turn on HTTPS Certificates. See https://tailscale.com/kb/1153/enabling-https"
+            ),
+            Some("https://login.tailscale.com/admin/dns".into())
+        );
+        assert_eq!(consent_url_in("serve is running"), None);
+        assert_eq!(
+            extract_https_url("see https://example.com then https://login.tailscale.com/a/b"),
+            Some("https://login.tailscale.com/a/b".into())
+        );
     }
 }

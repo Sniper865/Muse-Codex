@@ -1,8 +1,9 @@
 //! Native desktop GUI (egui/eframe). Double-clicking the executable opens
 //! this window; no terminal is involved in normal use.
 //!
-//! Look and feel: warm cream, terracotta accent, serif display titles and
-//! a quiet sidebar — a home for your Muse, not a server panel. Icons are
+//! Look and feel: clean like Claude — narrow sidebar with chats,
+//! no giant cards, dark by default with a warm-cream light option,
+//! terracotta accent, interface in Spanish. Icons are
 //! Phosphor (egui-phosphor, MIT), and the token is never shown on screen
 //! unless explicitly revealed. Chat is an order inbox for the Muse.
 
@@ -19,93 +20,205 @@ use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-const BG: egui::Color32 = egui::Color32::from_rgb(0xFA, 0xF9, 0xF5);
-const SIDEBAR: egui::Color32 = egui::Color32::from_rgb(0xF0, 0xEE, 0xE6);
-const CARD: egui::Color32 = egui::Color32::from_rgb(0xFF, 0xFF, 0xFF);
-const BORDER: egui::Color32 = egui::Color32::from_rgb(0xE6, 0xE2, 0xD6);
-const INK: egui::Color32 = egui::Color32::from_rgb(0x2B, 0x29, 0x24);
-const MUTED: egui::Color32 = egui::Color32::from_rgb(0x73, 0x6E, 0x62);
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(0xC1, 0x5F, 0x3C);
-const ACCENT_SOFT: egui::Color32 = egui::Color32::from_rgb(0xF5, 0xE8, 0xE1);
-const SELECTED: egui::Color32 = egui::Color32::from_rgb(0xE9, 0xE5, 0xD8);
-const GREEN: egui::Color32 = egui::Color32::from_rgb(0x3E, 0x7C, 0x4F);
-const AMBER: egui::Color32 = egui::Color32::from_rgb(0xA6, 0x6A, 0x14);
-const RED: egui::Color32 = egui::Color32::from_rgb(0xB3, 0x40, 0x2E);
+/// Claude-style palette. Dark by default (like the reference Dani
+/// sent); light keeps the warm cream. Stored in a thread-local set
+/// each frame from the config, so every helper paints with the
+/// active theme without threading it through every call.
+#[derive(Clone, Copy)]
+struct Palette {
+    bg: egui::Color32,
+    sidebar: egui::Color32,
+    card: egui::Color32,
+    border: egui::Color32,
+    ink: egui::Color32,
+    muted: egui::Color32,
+    accent: egui::Color32,
+    accent_soft: egui::Color32,
+    selected: egui::Color32,
+    hover: egui::Color32,
+    bubble: egui::Color32,
+    on_accent: egui::Color32,
+    green: egui::Color32,
+    amber: egui::Color32,
+    red: egui::Color32,
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> egui::Color32 {
+    egui::Color32::from_rgb(r, g, b)
+}
+
+const DARK: Palette = Palette {
+    bg: rgb(0x26, 0x26, 0x24),
+    sidebar: rgb(0x1E, 0x1E, 0x1C),
+    card: rgb(0x30, 0x30, 0x2E),
+    border: rgb(0x3E, 0x3D, 0x3A),
+    ink: rgb(0xED, 0xEC, 0xE8),
+    muted: rgb(0xA8, 0xA2, 0x9A),
+    accent: rgb(0xD9, 0x77, 0x57),
+    accent_soft: rgb(0x3D, 0x2E, 0x28),
+    selected: rgb(0x3A, 0x39, 0x36),
+    hover: rgb(0x32, 0x31, 0x2E),
+    bubble: rgb(0x3A, 0x39, 0x36),
+    on_accent: rgb(0xFF, 0xFF, 0xFF),
+    green: rgb(0x7F, 0xB8, 0x8A),
+    amber: rgb(0xD9, 0xA4, 0x41),
+    red: rgb(0xE0, 0x6C, 0x5C),
+};
+
+const LIGHT: Palette = Palette {
+    bg: rgb(0xFA, 0xF9, 0xF5),
+    sidebar: rgb(0xF0, 0xEE, 0xE6),
+    card: rgb(0xFF, 0xFF, 0xFF),
+    border: rgb(0xE6, 0xE2, 0xD6),
+    ink: rgb(0x2B, 0x29, 0x24),
+    muted: rgb(0x73, 0x6E, 0x62),
+    accent: rgb(0xC1, 0x5F, 0x3C),
+    accent_soft: rgb(0xF5, 0xE8, 0xE1),
+    selected: rgb(0xE9, 0xE5, 0xD8),
+    hover: rgb(0xE7, 0xE3, 0xD7),
+    bubble: rgb(0xF0, 0xEE, 0xE6),
+    on_accent: rgb(0xFF, 0xFF, 0xFF),
+    green: rgb(0x3E, 0x7C, 0x4F),
+    amber: rgb(0xA6, 0x6A, 0x14),
+    red: rgb(0xB3, 0x40, 0x2E),
+};
+
+thread_local! {
+    static PALETTE: std::cell::Cell<Palette> = const { std::cell::Cell::new(DARK) };
+}
+
+fn pal() -> Palette {
+    PALETTE.with(|p| p.get())
+}
+
+fn set_palette(dark: bool) {
+    PALETTE.with(|p| p.set(if dark { DARK } else { LIGHT }));
+}
+
+fn is_dark() -> bool {
+    pal().bg == DARK.bg
+}
 
 fn serif(text: &str, size: f32) -> egui::RichText {
     egui::RichText::new(text)
         .family(egui::FontFamily::Name("serif".into()))
         .size(size)
-        .color(INK)
+        .color(pal().ink)
 }
 
 fn body(text: &str) -> egui::RichText {
-    egui::RichText::new(text).size(14.5).color(INK)
+    egui::RichText::new(text).size(14.0).color(pal().ink)
 }
 
 fn muted_text(text: &str) -> egui::RichText {
-    egui::RichText::new(text).size(14.0).color(MUTED)
+    egui::RichText::new(text).size(13.5).color(pal().muted)
 }
 
+/// A quiet section, not a giant card: thin border, small padding.
 fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
-        .fill(CARD)
-        .stroke(egui::Stroke::new(1.0, BORDER))
-        .corner_radius(16.0)
-        .shadow(egui::Shadow {
-            offset: [0, 1],
-            blur: 8,
-            spread: 0,
-            color: egui::Color32::from_black_alpha(14),
-        })
-        .inner_margin(egui::Margin::same(22))
+        .fill(pal().card)
+        .stroke(egui::Stroke::new(1.0, pal().border))
+        .corner_radius(12.0)
+        .inner_margin(egui::Margin::same(16))
         .show(ui, add);
-    ui.add_space(16.0);
+    ui.add_space(12.0);
 }
 
 fn card_title(ui: &mut egui::Ui, text: &str) {
-    ui.label(egui::RichText::new(text).size(16.0).strong().color(INK));
-    ui.add_space(6.0);
+    ui.label(
+        egui::RichText::new(text)
+            .size(14.5)
+            .strong()
+            .color(pal().ink),
+    );
+    ui.add_space(4.0);
+}
+
+fn page_title(ui: &mut egui::Ui, text: &str) {
+    ui.label(serif(text, 22.0));
+    ui.add_space(4.0);
 }
 
 fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(egui::RichText::new(label).size(15.0).color(CARD))
-            .fill(ACCENT)
-            .corner_radius(10.0)
-            .min_size(egui::vec2(0.0, 40.0)),
+        egui::Button::new(egui::RichText::new(label).size(14.0).color(pal().on_accent))
+            .fill(pal().accent)
+            .corner_radius(8.0)
+            .min_size(egui::vec2(0.0, 34.0)),
     )
 }
 
 fn big_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add_sized(
-        [ui.available_width(), 50.0],
-        egui::Button::new(egui::RichText::new(label).size(16.5).color(CARD))
-            .fill(ACCENT)
-            .corner_radius(12.0),
+        [ui.available_width(), 40.0],
+        egui::Button::new(egui::RichText::new(label).size(15.0).color(pal().on_accent))
+            .fill(pal().accent)
+            .corner_radius(10.0),
     )
 }
 
 fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(egui::RichText::new(label).size(14.5).color(INK))
-            .fill(CARD)
-            .stroke(egui::Stroke::new(1.0, BORDER))
-            .corner_radius(10.0)
-            .min_size(egui::vec2(0.0, 38.0)),
+        egui::Button::new(egui::RichText::new(label).size(13.5).color(pal().ink))
+            .fill(pal().card)
+            .stroke(egui::Stroke::new(1.0, pal().border))
+            .corner_radius(8.0)
+            .min_size(egui::vec2(0.0, 32.0)),
     )
 }
 
 fn quiet_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(egui::RichText::new(label).size(14.0).color(MUTED))
+        egui::Button::new(egui::RichText::new(label).size(13.5).color(pal().muted))
             .fill(egui::Color32::TRANSPARENT)
-            .corner_radius(10.0)
-            .min_size(egui::vec2(0.0, 36.0)),
+            .corner_radius(8.0)
+            .min_size(egui::vec2(0.0, 30.0)),
     )
+}
+
+/// One clean sidebar row: small icon + label, soft highlight.
+fn side_row(ui: &mut egui::Ui, glyph: &str, label: &str, selected: bool) -> bool {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 8.0, pal().selected);
+    } else if response.hovered() {
+        painter.rect_filled(rect, 8.0, pal().hover);
+    }
+    let color = if selected { pal().ink } else { pal().muted };
+    painter.text(
+        egui::pos2(rect.left() + 16.0, rect.center().y),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::proportional(16.0),
+        color,
+    );
+    painter.text(
+        egui::pos2(rect.left() + 34.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.5),
+        color,
+    );
+    response.clicked()
+}
+
+fn truncate_label(text: &str, max: usize) -> String {
+    let clean = text.trim().replace('\n', " ");
+    if clean.chars().count() <= max {
+        clean
+    } else {
+        format!(
+            "{}…",
+            clean.chars().take(max).collect::<String>().trim_end()
+        )
+    }
 }
 
 /// Phosphor icon glyph as rich text (egui-phosphor registers the font
@@ -125,10 +238,10 @@ fn draw_mark(painter: &egui::Painter, center: egui::Pos2, radius: f32) {
         let dir = egui::vec2(a.cos(), a.sin());
         painter.line_segment(
             [center - dir * radius * 0.25, center + dir * radius],
-            egui::Stroke::new(radius * 0.42, ACCENT),
+            egui::Stroke::new(radius * 0.42, pal().accent),
         );
     }
-    painter.circle_filled(center, radius * 0.22, ACCENT);
+    painter.circle_filled(center, radius * 0.22, pal().accent);
 }
 
 fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
@@ -224,7 +337,12 @@ pub struct App {
     serve_https_port: Option<u16>,
     ts_status: Option<crate::tailscale::TsStatus>,
     ts_checking: bool,
-    ts_events: Option<mpsc::Receiver<TsEvent>>,
+    ts_events: mpsc::Receiver<TsEvent>,
+    ts_tx: mpsc::Sender<TsEvent>,
+    /// Generation counter cancelling the auto-connect retry thread
+    /// when the user disconnects or connects by hand.
+    auto_gen: Arc<AtomicU64>,
+    minimize_pending: bool,
     url_copied_until: Option<Instant>,
     activity: Vec<String>,
     last_activity_read: Instant,
@@ -246,6 +364,9 @@ pub struct App {
     chat_input: String,
     last_chats_read: Instant,
     confirm_delete_chat: Option<String>,
+    chat_search: String,
+    show_chat_search: bool,
+    applied_theme: String,
     // New project / file actions
     new_project_parent: Option<PathBuf>,
     new_project_name: String,
@@ -260,14 +381,15 @@ pub struct App {
 }
 
 impl App {
-    fn new(config: Config, config_path: PathBuf, first_run: bool) -> Self {
+    fn new(config: Config, config_path: PathBuf, first_run: bool, minimized: bool) -> Self {
         let paused = config.paused || load_shared_state(&state_path_for(&config_path)).paused;
         let bind_input = config.bind.clone();
+        let (ts_tx, ts_events) = mpsc::channel::<TsEvent>();
         let mut app = Self {
             config,
             config_path,
             first_run,
-            page: Page::Status,
+            page: Page::Chat,
             server: None,
             state: ServerState::Stopped,
             paused,
@@ -286,7 +408,10 @@ impl App {
             serve_https_port: None,
             ts_status: None,
             ts_checking: false,
-            ts_events: None,
+            ts_events,
+            ts_tx,
+            auto_gen: Arc::new(AtomicU64::new(0)),
+            minimize_pending: minimized,
             url_copied_until: None,
             activity: Vec::new(),
             last_activity_read: Instant::now() - Duration::from_secs(10),
@@ -305,6 +430,9 @@ impl App {
             chat_input: String::new(),
             last_chats_read: Instant::now() - Duration::from_secs(10),
             confirm_delete_chat: None,
+            chat_search: String::new(),
+            show_chat_search: false,
+            applied_theme: String::new(),
             new_project_parent: None,
             new_project_name: String::new(),
             file_action: None,
@@ -316,7 +444,22 @@ impl App {
             update_busy: false,
         };
         app.maybe_autostart();
-        app.check_tailscale();
+        // Keep the Windows startup entry pointing at this exe (it can
+        // move across Velopack updates).
+        if app.config.start_with_windows {
+            let minimized = app.config.start_minimized;
+            std::thread::spawn(move || {
+                let _ = crate::autostart::apply(true, minimized);
+            });
+        }
+        // v0.6: no Connect button after the first time. If Tailscale
+        // and folders are ready, connect in the background; the
+        // retry thread also covers Tailscale starting after us.
+        if app.config.should_auto_connect() {
+            app.start_auto_connect();
+        } else {
+            app.check_tailscale();
+        }
         app
     }
 
@@ -403,7 +546,7 @@ impl App {
         match self.config.save(&self.config_path) {
             Ok(()) => true,
             Err(e) => {
-                self.message = Some((format!("Could not save config: {e:#}"), true));
+                self.message = Some((format!("No se pudo guardar la configuración: {e:#}"), true));
                 false
             }
         }
@@ -413,7 +556,7 @@ impl App {
         match self.config.add_root(input) {
             Ok(root) => {
                 if self.save() {
-                    self.message = Some((format!("Folder added: {}", root.display()), false));
+                    self.message = Some((format!("Carpeta añadida: {}", root.display()), false));
                     self.folder_input.clear();
                     self.restart_server();
                 }
@@ -424,7 +567,7 @@ impl App {
 
     fn pick_folder(&mut self) {
         if let Some(dir) = rfd::FileDialog::new()
-            .set_title("Choose a folder your Muse may read")
+            .set_title("Elige una carpeta que tu Muse pueda leer")
             .pick_folder()
         {
             self.add_folder(&dir.to_string_lossy());
@@ -447,15 +590,13 @@ impl App {
             }
             Ok(_) => {
                 self.message = Some((
-                    format!(
-                        "Copy failed: the clipboard did not keep the {what}. Copy it manually."
-                    ),
+                    format!("La copia falló: el portapapeles no guardó {what}. Cópialo a mano."),
                     true,
                 ));
                 false
             }
             Err(e) => {
-                self.message = Some((format!("Could not copy the {what}: {e}"), true));
+                self.message = Some((format!("No se pudo copiar {what}: {e}"), true));
                 false
             }
         }
@@ -463,7 +604,7 @@ impl App {
 
     fn copy_token(&mut self) {
         let token = self.config.token.clone();
-        if self.copy_to_clipboard(&token, "Token") {
+        if self.copy_to_clipboard(&token, "el token") {
             self.copied_until = Some(Instant::now() + Duration::from_secs(3));
         } else {
             self.copied_until = None;
@@ -476,7 +617,10 @@ impl App {
             paused: self.paused,
         };
         if let Err(e) = save_shared_state(&state_path_for(&self.config_path), &state) {
-            self.message = Some((format!("Could not save pause state: {e:#}"), true));
+            self.message = Some((
+                format!("No se pudo guardar el estado de pausa: {e:#}"),
+                true,
+            ));
         }
     }
 
@@ -513,8 +657,7 @@ impl App {
             return;
         }
         self.ts_checking = true;
-        let (tx, rx) = mpsc::channel::<TsEvent>();
-        self.ts_events = Some(rx);
+        let tx = self.ts_tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(TsEvent::Detected(crate::tailscale::detect()));
         });
@@ -531,28 +674,83 @@ impl App {
         }
         if !self.has_folders() {
             self.message = Some((
-                "Choose a folder first; the bridge needs to be running.".into(),
+                "Elige primero una carpeta; el puente tiene que estar en marcha.".into(),
                 true,
             ));
+            return;
+        }
+        // Pressing Connect by hand clears any remembered disconnect
+        // and supersedes the auto-connect retry thread.
+        self.auto_gen.fetch_add(1, Ordering::SeqCst);
+        if self.config.user_disconnected {
+            self.config.user_disconnected = false;
+            let _ = self.save();
+        }
+        let Some(port) = self.ensure_local_bind() else {
+            return;
+        };
+        self.tunnel_state = TunnelState::Connecting(ConnectKind::Tailscale);
+        let tx = self.ts_tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(TsEvent::ServeDone(crate::tailscale::enable_serve(port)));
+        });
+    }
+
+    /// Auto-connect on open (v0.6): server + `tailscale serve` in the
+    /// background, retrying for up to two minutes while Tailscale
+    /// itself is still starting. Runs in its own thread, so it works
+    /// even when the window opens minimized and egui paints no
+    /// frames; the GUI state catches up on the next frame. Cancelled
+    /// by Disconnect/Cancel or a manual Connect (generation counter).
+    fn start_auto_connect(&mut self) {
+        if matches!(self.tunnel_state, TunnelState::Connecting(_))
+            || matches!(self.tunnel_state, TunnelState::Active(_))
+            || !self.config.should_auto_connect()
+        {
             return;
         }
         let Some(port) = self.ensure_local_bind() else {
             return;
         };
         self.tunnel_state = TunnelState::Connecting(ConnectKind::Tailscale);
-        let (tx, rx) = mpsc::channel::<TsEvent>();
-        self.ts_events = Some(rx);
+        let gen = self.auto_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        let auto_gen = Arc::clone(&self.auto_gen);
+        let tx = self.ts_tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(TsEvent::ServeDone(crate::tailscale::enable_serve(port)));
+            let mut last_status = None;
+            for _ in 0..24 {
+                if auto_gen.load(Ordering::SeqCst) != gen {
+                    return;
+                }
+                let status = crate::tailscale::detect();
+                if matches!(status, crate::tailscale::TsStatus::Running { .. }) {
+                    let _ = tx.send(TsEvent::Detected(status));
+                    let _ = tx.send(TsEvent::ServeDone(crate::tailscale::enable_serve(port)));
+                    return;
+                }
+                last_status = Some(status.clone());
+                let _ = tx.send(TsEvent::Detected(status));
+                std::thread::sleep(Duration::from_secs(5));
+            }
+            if auto_gen.load(Ordering::SeqCst) == gen {
+                let _ = tx.send(TsEvent::ServeDone(Err(format!(
+                    "Muse Codex no pudo conectar automáticamente porque Tailscale aún no está conectado ({}). Conecta Tailscale y pulsa Conectar aquí; después, abrir la app conectará solo.",
+                    match last_status {
+                        Some(crate::tailscale::TsStatus::NotInstalled) => "no instalado",
+                        Some(crate::tailscale::TsStatus::NeedsLogin(_)) => "falta iniciar sesión",
+                        Some(crate::tailscale::TsStatus::Stopped) => "parado",
+                        Some(crate::tailscale::TsStatus::NoMagicDns) => "MagicDNS desactivado",
+                        _ => "no responde",
+                    }
+                ))));
+            }
         });
     }
 
     fn poll_tailscale(&mut self) {
         let mut events = Vec::new();
-        if let Some(rx) = &self.ts_events {
-            while let Ok(ev) = rx.try_recv() {
-                events.push(ev);
-            }
+        while let Ok(ev) = self.ts_events.try_recv() {
+            events.push(ev);
         }
         for ev in events {
             match ev {
@@ -573,6 +771,13 @@ impl App {
                             let _ = crate::tailscale::disable_serve(https_port, local_port);
                         });
                         continue;
+                    }
+                    // First successful connection done: from now on
+                    // opening the app connects by itself (v0.6).
+                    if !self.config.connected_once() || self.config.user_disconnected {
+                        self.config.has_connected_once = Some(true);
+                        self.config.user_disconnected = false;
+                        let _ = self.save();
                     }
                     self.serve_https_port = Some(on.https_port);
                     self.active_kind = Some(ConnectKind::Tailscale);
@@ -605,6 +810,13 @@ impl App {
     /// Disconnect whichever path is active. For Tailscale this turns
     /// off exactly our serve handler (never `serve reset`).
     fn stop_connection(&mut self) {
+        // Disconnect/Cancel by hand: remember it, so auto-connect
+        // stays off until the user presses Connect again.
+        self.auto_gen.fetch_add(1, Ordering::SeqCst);
+        if !self.config.user_disconnected {
+            self.config.user_disconnected = true;
+            let _ = self.save();
+        }
         if let Some(https_port) = self.serve_https_port.take() {
             let local_port = self.local_port();
             std::thread::spawn(move || {
@@ -627,9 +839,14 @@ impl App {
         if self.tunnel.is_some() {
             return;
         }
+        self.auto_gen.fetch_add(1, Ordering::SeqCst);
+        if self.config.user_disconnected {
+            self.config.user_disconnected = false;
+            let _ = self.save();
+        }
         if !self.has_folders() {
             self.message = Some((
-                "Choose a folder first; the tunnel needs the bridge running.".into(),
+                "Elige primero una carpeta; el túnel necesita el puente en marcha.".into(),
                 true,
             ));
             return;
@@ -642,7 +859,7 @@ impl App {
         // already ships; nothing is downloaded.
         let Some(ssh) = crate::tunnel::find_ssh() else {
             self.tunnel_state = TunnelState::Failed(
-                "Windows OpenSSH client (ssh.exe) not found. Install it in Settings > Apps > Optional features > OpenSSH Client, then try again."
+                "No se encontró el cliente OpenSSH de Windows (ssh.exe). Instálalo en Configuración > Aplicaciones > Características opcionales > Cliente OpenSSH y reinténtalo."
                     .into(),
             );
             return;
@@ -693,7 +910,7 @@ impl App {
             }
             Err(e) => {
                 self.tunnel_state = TunnelState::Failed(format!(
-                    "Could not start the Windows OpenSSH client ({}): {e}",
+                    "No se pudo arrancar el cliente OpenSSH de Windows ({}): {e}",
                     ssh.display()
                 ));
             }
@@ -719,6 +936,10 @@ impl App {
         for ev in events {
             match ev {
                 TunnelEvent::Url(url) => {
+                    if !self.config.connected_once() {
+                        self.config.has_connected_once = Some(true);
+                        let _ = self.save();
+                    }
                     self.active_kind = Some(ConnectKind::PublicTunnel);
                     self.tunnel_state = TunnelState::Active(url);
                 }
@@ -739,12 +960,12 @@ impl App {
                     failure = Some(match &handle.last_log {
                         Some(line) => match crate::tunnel::error_hint(line) {
                             Some(hint) => {
-                                format!("The tunnel stopped ({status}): {line}\n{hint}")
+                                format!("El túnel se paró ({status}): {line}\n{hint}")
                             }
-                            None => format!("The tunnel stopped ({status}): {line}"),
+                            None => format!("El túnel se paró ({status}): {line}"),
                         },
                         None => format!(
-                            "The tunnel stopped ({status}). Turn it on again to get a new address."
+                            "El túnel se paró ({status}). Vuelve a activarlo para obtener una dirección nueva."
                         ),
                     });
                 }
@@ -755,7 +976,7 @@ impl App {
                     ) && handle.started.elapsed() > Duration::from_secs(45)
                     {
                         failure = Some(
-                            "The public tunnel did not produce an address in 45 seconds. Check your internet connection, or use Tailscale instead: it is the recommended, private way."
+                            "El túnel público no dio una dirección en 45 segundos. Revisa tu conexión o usa Tailscale: es la vía recomendada y privada."
                                 .into(),
                         );
                     }
@@ -809,12 +1030,18 @@ impl App {
         }
     }
 
-    fn pending_orders(&self) -> usize {
-        self.chats
-            .iter()
-            .flat_map(|c| c.messages.iter())
-            .filter(|m| m.role == ChatRole::User && m.status != OrderStatus::Done)
-            .count()
+    fn new_chat(&mut self) {
+        match create_chat(&self.config_path, None) {
+            Ok(chat) => {
+                self.active_chat = Some(chat.id);
+                self.page = Page::Chat;
+                self.last_chats_read = Instant::now() - Duration::from_secs(10);
+                self.refresh_chats();
+            }
+            Err(e) => {
+                self.message = Some((format!("No se pudo crear el chat: {e:#}"), true));
+            }
+        }
     }
 
     fn send_chat_message(&mut self) {
@@ -830,7 +1057,7 @@ impl App {
                     chat.id
                 }
                 Err(e) => {
-                    self.message = Some((format!("Could not create chat: {e:#}"), true));
+                    self.message = Some((format!("No se pudo crear el chat: {e:#}"), true));
                     return;
                 }
             },
@@ -841,7 +1068,7 @@ impl App {
                 self.last_chats_read = Instant::now() - Duration::from_secs(10);
                 self.refresh_chats();
             }
-            Err(e) => self.message = Some((format!("Could not send: {e:#}"), true)),
+            Err(e) => self.message = Some((format!("No se pudo enviar: {e:#}"), true)),
         }
     }
 
@@ -887,7 +1114,7 @@ impl App {
                 self.active_tab = self.open_files.len() - 1;
             }
             Err(e) => {
-                self.message = Some((format!("Cannot open {}: {e}", path.display()), true));
+                self.message = Some((format!("No se puede abrir {}: {e}", path.display()), true));
             }
         }
     }
@@ -921,9 +1148,9 @@ impl App {
                 if let Some(f) = self.open_files.get_mut(self.active_tab) {
                     f.saved = f.content.clone();
                 }
-                self.message = Some((format!("Saved {}", path.display()), false));
+                self.message = Some((format!("Guardado {}", path.display()), false));
             }
-            Err(e) => self.message = Some((format!("Could not save: {e}"), true)),
+            Err(e) => self.message = Some((format!("No se pudo guardar: {e}"), true)),
         }
     }
 
@@ -934,7 +1161,7 @@ impl App {
             || name == "."
             || name == ".."
         {
-            self.message = Some(("Use a plain file or folder name.".into(), true));
+            self.message = Some(("Usa un nombre simple de archivo o carpeta.".into(), true));
             return;
         }
         let roots = self.config.canonical_roots();
@@ -944,10 +1171,10 @@ impl App {
                 FileAction::NewFile(dir) => {
                     let target = dir.join(&name);
                     if !inside(dir) {
-                        return Err("Outside the authorized projects.".into());
+                        return Err("Fuera de los proyectos autorizados.".into());
                     }
                     if target.exists() {
-                        return Err("That file already exists.".into());
+                        return Err("Ese archivo ya existe.".into());
                     }
                     std::fs::write(&target, "").map_err(|e| e.to_string())?;
                     Ok(target)
@@ -955,22 +1182,22 @@ impl App {
                 FileAction::NewFolder(dir) => {
                     let target = dir.join(&name);
                     if !inside(dir) {
-                        return Err("Outside the authorized projects.".into());
+                        return Err("Fuera de los proyectos autorizados.".into());
                     }
                     if target.exists() {
-                        return Err("That folder already exists.".into());
+                        return Err("Esa carpeta ya existe.".into());
                     }
                     std::fs::create_dir(&target).map_err(|e| e.to_string())?;
                     Ok(target)
                 }
                 FileAction::Rename(path) => {
-                    let parent = path.parent().ok_or("No parent folder.")?;
+                    let parent = path.parent().ok_or("Sin carpeta padre.")?;
                     let target = parent.join(&name);
                     if !inside(parent) {
-                        return Err("Outside the authorized projects.".into());
+                        return Err("Fuera de los proyectos autorizados.".into());
                     }
                     if target.exists() {
-                        return Err("That name already exists here.".into());
+                        return Err("Ese nombre ya existe aquí.".into());
                     }
                     std::fs::rename(path, &target).map_err(|e| e.to_string())?;
                     // Keep open tabs pointing at the renamed file.
@@ -992,7 +1219,7 @@ impl App {
                 } else {
                     self.expanded_dirs.insert(target.clone());
                 }
-                self.message = Some((format!("Done: {}", target.display()), false));
+                self.message = Some((format!("Hecho: {}", target.display()), false));
             }
             Err(e) => self.message = Some((e, true)),
         }
@@ -1001,7 +1228,7 @@ impl App {
     fn delete_to_trash(&mut self, target: PathBuf) {
         let roots = self.config.canonical_roots();
         if !roots.iter().any(|r| target.starts_with(r)) {
-            self.message = Some(("Outside the authorized projects.".into(), true));
+            self.message = Some(("Fuera de los proyectos autorizados.".into(), true));
             return;
         }
         let dir = self
@@ -1031,9 +1258,9 @@ impl App {
                     self.active_tab -= 1;
                 }
                 self.selected_path = None;
-                self.message = Some((format!("Moved to trash: {}", target.display()), false));
+                self.message = Some((format!("Movido a la papelera: {}", target.display()), false));
             }
-            Err(e) => self.message = Some((format!("Could not delete: {e}"), true)),
+            Err(e) => self.message = Some((format!("No se pudo eliminar: {e}"), true)),
         }
     }
 
@@ -1041,9 +1268,9 @@ impl App {
         if let Some((text, is_error)) = &self.message {
             ui.add_space(4.0);
             ui.label(egui::RichText::new(text).size(14.0).color(if *is_error {
-                RED
+                pal().red
             } else {
-                GREEN
+                pal().green
             }));
         }
     }
@@ -1095,10 +1322,10 @@ impl App {
                 ui.allocate_exact_size(egui::vec2(56.0, 56.0), egui::Sense::hover());
             draw_mark(ui.painter(), rect.center(), 22.0);
             ui.add_space(10.0);
-            ui.label(serif("Your Muse, at home on this PC", 30.0));
+            ui.label(serif("Tu Muse, en casa en este PC", 30.0));
             ui.add_space(8.0);
             ui.label(muted_text(
-                "Two steps and your Muse can see the folders you choose, over your private Tailscale network. Writes always ask first, unless you allow them.",
+                "Dos pasos y tu Muse podrá ver las carpetas que elijas, por tu red privada Tailscale. Escribir siempre pide permiso, salvo que lo permitas.",
             ));
             ui.add_space(28.0);
         });
@@ -1109,28 +1336,28 @@ impl App {
             ui.horizontal(|ui| {
                 step_badge(ui, "1");
                 ui.label(
-                    egui::RichText::new("Choose a folder your Muse may read")
+                    egui::RichText::new("Elige una carpeta que tu Muse pueda leer")
                         .size(16.0)
                         .strong()
-                        .color(INK),
+                        .color(pal().ink),
                 );
             });
             ui.add_space(12.0);
             let roots: Vec<PathBuf> = self.config.allowed_roots.clone();
             if roots.is_empty() {
-                if big_primary_button(ui, "Choose folder").clicked() {
+                if big_primary_button(ui, "Elegir carpeta").clicked() {
                     self.pick_folder();
                 }
             } else {
                 for root in &roots {
                     ui.horizontal(|ui| {
-                        icon_label(ui, ph::CHECK_CIRCLE, 18.0, GREEN);
+                        icon_label(ui, ph::CHECK_CIRCLE, 18.0, pal().green);
                         ui.label(body(&root.display().to_string()));
                     });
                     ui.add_space(4.0);
                 }
                 ui.add_space(6.0);
-                if secondary_button(ui, "Add another folder").clicked() {
+                if secondary_button(ui, "Añadir otra carpeta").clicked() {
                     self.pick_folder();
                 }
             }
@@ -1141,10 +1368,10 @@ impl App {
             ui.horizontal(|ui| {
                 step_badge(ui, "2");
                 ui.label(
-                    egui::RichText::new("Connect your Muse")
+                    egui::RichText::new("Conecta tu Muse")
                         .size(16.0)
                         .strong()
-                        .color(INK),
+                        .color(pal().ink),
                 );
             });
             ui.add_space(12.0);
@@ -1159,7 +1386,7 @@ impl App {
         if self.ts_checking && self.ts_status.is_none() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(muted_text("Checking Tailscale…"));
+                ui.label(muted_text("Comprobando Tailscale…"));
             });
             return;
         }
@@ -1167,27 +1394,25 @@ impl App {
             None => {}
             Some(TsStatus::Running { dns_name }) => {
                 ui.horizontal(|ui| {
-                    status_dot(ui, GREEN);
-                    ui.label(body(&format!(
-                        "Tailscale connected — this PC is {dns_name}"
-                    )));
+                    status_dot(ui, pal().green);
+                    ui.label(body(&format!("Tailscale conectado: este PC es {dns_name}")));
                 });
             }
             Some(TsStatus::NotInstalled) => {
                 ui.label(
                     egui::RichText::new(
-                        "Tailscale is not installed on this PC yet. It is free and takes a minute: install it, sign in, then come back here.",
+                        "Tailscale aún no está instalado en este PC. Es gratis y tarda un minuto: instálalo, inicia sesión y vuelve aquí.",
                     )
                     .size(14.0)
-                    .color(AMBER),
+                    .color(pal().amber),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if secondary_button(ui, "Download Tailscale for Windows").clicked() {
+                    if secondary_button(ui, "Descargar Tailscale para Windows").clicked() {
                         ui.ctx()
                             .open_url(egui::OpenUrl::new_tab(crate::tailscale::DOWNLOAD_URL));
                     }
-                    if quiet_button(ui, "Check again").clicked() {
+                    if quiet_button(ui, "Comprobar otra vez").clicked() {
                         self.check_tailscale();
                     }
                 });
@@ -1195,19 +1420,19 @@ impl App {
             Some(TsStatus::NeedsLogin(auth)) => {
                 ui.label(
                     egui::RichText::new(
-                        "Tailscale is installed but needs you to sign in. Sign in, then come back here.",
+                        "Tailscale está instalado pero tienes que iniciar sesión. Hazlo y vuelve aquí.",
                     )
                     .size(14.0)
-                    .color(AMBER),
+                    .color(pal().amber),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if let Some(url) = auth {
-                        if secondary_button(ui, "Sign in to Tailscale").clicked() {
+                        if secondary_button(ui, "Iniciar sesión en Tailscale").clicked() {
                             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                         }
                     }
-                    if quiet_button(ui, "Check again").clicked() {
+                    if quiet_button(ui, "Comprobar otra vez").clicked() {
                         self.check_tailscale();
                     }
                 });
@@ -1215,39 +1440,39 @@ impl App {
             Some(TsStatus::Stopped) => {
                 ui.label(
                     egui::RichText::new(
-                        "Tailscale is installed but stopped. Open Tailscale and connect it, then come back here.",
+                        "Tailscale está instalado pero parado. Ábrelo, conéctalo y vuelve aquí.",
                     )
                     .size(14.0)
-                    .color(AMBER),
+                    .color(pal().amber),
                 );
                 ui.add_space(8.0);
-                if quiet_button(ui, "Check again").clicked() {
+                if quiet_button(ui, "Comprobar otra vez").clicked() {
                     self.check_tailscale();
                 }
             }
             Some(TsStatus::NoMagicDns) => {
                 ui.label(
                     egui::RichText::new(
-                        "MagicDNS is off for your tailnet, so this PC has no private https name yet. Turn on MagicDNS and HTTPS Certificates in the Tailscale admin console, then come back here.",
+                        "MagicDNS está desactivado en tu red, así que este PC aún no tiene nombre https privado. Activa MagicDNS y los certificados HTTPS en la consola de Tailscale y vuelve aquí.",
                     )
                     .size(14.0)
-                    .color(AMBER),
+                    .color(pal().amber),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if secondary_button(ui, "Open Tailscale DNS settings").clicked() {
+                    if secondary_button(ui, "Abrir ajustes DNS de Tailscale").clicked() {
                         ui.ctx()
                             .open_url(egui::OpenUrl::new_tab(crate::tailscale::ADMIN_DNS_URL));
                     }
-                    if quiet_button(ui, "Check again").clicked() {
+                    if quiet_button(ui, "Comprobar otra vez").clicked() {
                         self.check_tailscale();
                     }
                 });
             }
             Some(TsStatus::Error(e)) => {
-                ui.label(egui::RichText::new(e).size(14.0).color(RED));
+                ui.label(egui::RichText::new(e).size(14.0).color(pal().red));
                 ui.add_space(8.0);
-                if quiet_button(ui, "Check again").clicked() {
+                if quiet_button(ui, "Comprobar otra vez").clicked() {
                     self.check_tailscale();
                 }
             }
@@ -1263,13 +1488,13 @@ impl App {
                 self.connected_block(ui, &url);
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if secondary_button(ui, "Disconnect").clicked() {
+                    if secondary_button(ui, "Desconectar").clicked() {
                         self.stop_connection();
                     }
                     let pause_label = if self.paused {
-                        "Resume access"
+                        "Reanudar acceso"
                     } else {
-                        "Pause access"
+                        "Pausar acceso"
                     };
                     if secondary_button(ui, pause_label).clicked() {
                         self.toggle_pause();
@@ -1279,9 +1504,9 @@ impl App {
                     ui.add_space(8.0);
                     ui.label(
                         egui::RichText::new(
-                            "Access is paused; your Muse cannot read anything right now.",
+                            "Acceso en pausa; tu Muse no puede leer nada ahora mismo.",
                         )
-                        .color(AMBER),
+                        .color(pal().amber),
                     );
                 }
             }
@@ -1290,13 +1515,13 @@ impl App {
                     ui.spinner();
                     ui.label(body(match kind {
                         ConnectKind::Tailscale => {
-                            "Connecting over Tailscale… (first time can take up to a minute while the certificate is issued)"
+                            "Conectando por Tailscale… (la primera vez puede tardar hasta un minuto mientras se emite el certificado)"
                         }
-                        ConnectKind::PublicTunnel => "Connecting the public tunnel…",
+                        ConnectKind::PublicTunnel => "Conectando el túnel público…",
                     }));
                 });
                 ui.add_space(10.0);
-                if secondary_button(ui, "Cancel").clicked() {
+                if secondary_button(ui, "Cancelar").clicked() {
                     self.stop_connection();
                 }
             }
@@ -1305,38 +1530,54 @@ impl App {
                 ui.add_space(12.0);
                 let enabled = self.has_folders();
                 let button = egui::Button::new(
-                    egui::RichText::new("Connect your Muse")
+                    egui::RichText::new("Conecta tu Muse")
                         .size(16.5)
-                        .color(CARD),
+                        .color(pal().card),
                 )
-                .fill(if enabled { ACCENT } else { MUTED })
+                .fill(if enabled { pal().accent } else { pal().muted })
                 .corner_radius(12.0);
                 if ui
                     .add_enabled(enabled, button)
-                    .on_disabled_hover_text("Choose a folder first")
+                    .on_disabled_hover_text("Elige primero una carpeta")
                     .clicked()
                 {
                     self.start_tailscale();
                 }
                 ui.add_space(10.0);
                 ui.label(muted_text(
-                    "Private address on your Tailscale network, https://this-pc.your-tailnet.ts.net — only your devices and your Muse can reach it. Nothing is exposed to the internet.",
+                    "Dirección privada en tu red Tailscale, https://este-pc.tu-red.ts.net: solo tus dispositivos y tu Muse pueden llegar. Nada queda expuesto a internet.",
                 ));
+                if self.config.user_disconnected {
+                    ui.add_space(6.0);
+                    ui.label(muted_text(
+                        "Desconectaste a mano, así que la app no reconectará sola hasta que pulses Conectar.",
+                    ));
+                } else if self.config.auto_connect && self.config.connected_once() {
+                    ui.add_space(6.0);
+                    ui.label(muted_text(
+                        "Al abrir la app se conecta automáticamente; esto solo lo pulsas la primera vez.",
+                    ));
+                }
                 ui.add_space(8.0);
-                if quiet_button(ui, "No Tailscale? Use a temporary public tunnel instead").clicked()
-                {
+                if quiet_button(ui, "¿Sin Tailscale? Usa un túnel público temporal").clicked() {
                     self.start_tunnel();
                 }
             }
             TunnelState::Failed(e) => {
-                ui.label(egui::RichText::new(format!("Connection failed: {e}")).color(RED));
+                ui.label(egui::RichText::new(format!("La conexión falló: {e}")).color(pal().red));
+                if let Some(url) = crate::tailscale::extract_https_url(&e) {
+                    ui.add_space(8.0);
+                    if secondary_button(ui, "Abrir la página de Tailscale del mensaje").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    }
+                }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    if primary_button(ui, "Try again with Tailscale").clicked() {
+                    if primary_button(ui, "Reintentar con Tailscale").clicked() {
                         self.tunnel_state = TunnelState::Off;
                         self.start_tailscale();
                     }
-                    if quiet_button(ui, "Use public tunnel instead").clicked() {
+                    if quiet_button(ui, "Usar el túnel público").clicked() {
                         self.tunnel_state = TunnelState::Off;
                         self.start_tunnel();
                     }
@@ -1348,18 +1589,18 @@ impl App {
     /// Address + what to do with it, shared by setup and Home.
     fn connected_block(&mut self, ui: &mut egui::Ui, url: &str) {
         ui.horizontal(|ui| {
-            status_dot(ui, GREEN);
+            status_dot(ui, pal().green);
             ui.label(
-                egui::RichText::new("Connected")
+                egui::RichText::new("Conectado")
                     .size(16.0)
                     .strong()
-                    .color(INK),
+                    .color(pal().ink),
             );
         });
         ui.add_space(12.0);
         egui::Frame::new()
-            .fill(BG)
-            .stroke(egui::Stroke::new(1.0, BORDER))
+            .fill(pal().bg)
+            .stroke(egui::Stroke::new(1.0, pal().border))
             .corner_radius(12.0)
             .inner_margin(egui::Margin::same(14))
             .show(ui, |ui| {
@@ -1367,7 +1608,7 @@ impl App {
                     egui::RichText::new(url)
                         .monospace()
                         .size(15.0)
-                        .color(ACCENT),
+                        .color(pal().accent),
                 );
             });
         ui.add_space(12.0);
@@ -1377,11 +1618,11 @@ impl App {
                 .map(|until| Instant::now() < until)
                 .unwrap_or(false);
             let label = if just_copied {
-                "Copied"
+                "Copiado"
             } else {
-                "Copy address"
+                "Copiar dirección"
             };
-            if primary_button(ui, label).clicked() && self.copy_to_clipboard(url, "Address") {
+            if primary_button(ui, label).clicked() && self.copy_to_clipboard(url, "Dirección") {
                 self.url_copied_until = Some(Instant::now() + Duration::from_secs(3));
             }
             let token_copied = self
@@ -1389,9 +1630,9 @@ impl App {
                 .map(|until| Instant::now() < until)
                 .unwrap_or(false);
             let token_label = if token_copied {
-                "Token copied"
+                "Token copiado"
             } else {
-                "Copy token"
+                "Copiar token"
             };
             if secondary_button(ui, token_label).clicked() {
                 self.copy_token();
@@ -1400,46 +1641,46 @@ impl App {
         ui.add_space(12.0);
         ui.label(muted_text(
             match self.active_kind {
-                Some(ConnectKind::PublicTunnel) => "This is a temporary public address, protected by your token; it changes every time and dies when you disconnect. Paste it to your Muse, and enter the token only in the secure card it shows you — never in chat.",
-                _ => "Private Tailscale address: only your tailnet can reach it. Paste it to your Muse, and enter the token only in the secure card it shows you — never in chat.",
+                Some(ConnectKind::PublicTunnel) => "Es una dirección pública temporal, protegida por tu token; cambia cada vez y muere al desconectar. Pégasela a tu Muse y mete el token solo en la tarjeta segura, nunca en el chat.",
+                _ => "Dirección privada de Tailscale: solo tu red puede llegar. Pégasela a tu Muse y mete el token solo en la tarjeta segura que te muestre, nunca en el chat.",
             },
         ));
     }
 
     fn status_page(&mut self, ui: &mut egui::Ui) {
-        ui.label(serif("Your Muse, at home on this PC", 28.0));
+        page_title(ui, "Tu Muse, en casa en este PC");
         ui.add_space(6.0);
         ui.label(muted_text(
-            "The projects it can see, what it has done, and the keys to pause or disconnect it.",
+            "Los proyectos que puede ver, lo que ha hecho y las llaves para pausarlo o desconectarlo.",
         ));
-        ui.add_space(20.0);
+        ui.add_space(12.0);
 
         // Connection
         card(ui, |ui| {
-            card_title(ui, "Connect your Muse");
+            card_title(ui, "Conecta tu Muse");
             self.connect_controls(ui);
             if matches!(self.tunnel_state, TunnelState::Off) {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let pause_label = if self.paused {
-                        "Resume access"
+                        "Reanudar acceso"
                     } else {
-                        "Pause access"
+                        "Pausar acceso"
                     };
                     if quiet_button(ui, pause_label).clicked() {
                         self.toggle_pause();
                     }
                     if matches!(self.state, ServerState::Running) {
-                        if quiet_button(ui, "Stop bridge").clicked() {
+                        if quiet_button(ui, "Parar puente").clicked() {
                             self.stop_server();
                         }
-                    } else if quiet_button(ui, "Start bridge").clicked() {
+                    } else if quiet_button(ui, "Arrancar puente").clicked() {
                         self.maybe_autostart();
                     }
                 });
                 if let ServerState::Failed(e) = &self.state {
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new(e.clone()).color(RED));
+                    ui.label(egui::RichText::new(e.clone()).color(pal().red));
                 }
             }
         });
@@ -1448,13 +1689,13 @@ impl App {
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Projects your Muse can see")
+                    egui::RichText::new("Proyectos que tu Muse puede ver")
                         .size(16.0)
                         .strong()
-                        .color(INK),
+                        .color(pal().ink),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if quiet_button(ui, "Manage").clicked() {
+                    if quiet_button(ui, "Gestionar").clicked() {
                         self.page = Page::Folders;
                     }
                 });
@@ -1462,18 +1703,18 @@ impl App {
             ui.add_space(8.0);
             let roots: Vec<PathBuf> = self.config.allowed_roots.clone();
             if roots.is_empty() {
-                ui.label(muted_text("No folders yet."));
+                ui.label(muted_text("Sin carpetas todavía."));
             } else {
                 for root in &roots {
                     ui.horizontal(|ui| {
-                        icon_label(ui, ph::FOLDER, 18.0, MUTED);
+                        icon_label(ui, ph::FOLDER, 18.0, pal().muted);
                         ui.label(body(&root.display().to_string()));
                     });
                     ui.add_space(4.0);
                 }
             }
             ui.add_space(8.0);
-            if secondary_button(ui, "Add folder").clicked() {
+            if secondary_button(ui, "Añadir carpeta").clicked() {
                 self.pick_folder();
             }
         });
@@ -1482,13 +1723,13 @@ impl App {
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new("Recent activity")
+                    egui::RichText::new("Actividad reciente")
                         .size(16.0)
                         .strong()
-                        .color(INK),
+                        .color(pal().ink),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if quiet_button(ui, "View all").clicked() {
+                    if quiet_button(ui, "Ver todo").clicked() {
                         self.page = Page::Activity;
                     }
                 });
@@ -1496,7 +1737,7 @@ impl App {
             ui.add_space(8.0);
             if self.activity.is_empty() {
                 ui.label(muted_text(
-                    "Nothing yet. What your Muse does will appear here.",
+                    "Nada todavía. Lo que haga tu Muse aparecerá aquí.",
                 ));
             } else {
                 for line in self.activity.iter().take(5) {
@@ -1504,7 +1745,7 @@ impl App {
                         egui::RichText::new(line)
                             .monospace()
                             .size(12.5)
-                            .color(MUTED),
+                            .color(pal().muted),
                     );
                     ui.add_space(2.0);
                 }
@@ -1514,15 +1755,15 @@ impl App {
     }
 
     fn activity_page(&mut self, ui: &mut egui::Ui) {
-        ui.label(serif("What your Muse has done", 28.0));
+        page_title(ui, "Lo que ha hecho tu Muse");
         ui.add_space(6.0);
         ui.label(muted_text(
-            "Every access is recorded here. Tokens and file contents are never logged.",
+            "Cada acceso queda registrado aquí. Nunca se guardan tokens ni contenidos de archivos.",
         ));
-        ui.add_space(20.0);
+        ui.add_space(12.0);
         card(ui, |ui| {
             if self.activity.is_empty() {
-                ui.label(muted_text("No activity yet."));
+                ui.label(muted_text("Sin actividad todavía."));
             } else {
                 egui::ScrollArea::vertical()
                     .max_height(520.0)
@@ -1532,7 +1773,7 @@ impl App {
                                 egui::RichText::new(line)
                                     .monospace()
                                     .size(12.5)
-                                    .color(MUTED),
+                                    .color(pal().muted),
                             );
                             ui.add_space(2.0);
                         }
@@ -1544,9 +1785,9 @@ impl App {
 
     fn permission_mode_label(mode: &str) -> &'static str {
         match mode {
-            "full" => "Full approval (automatic)",
-            "rules" => "Ask, with always-allow rules",
-            _ => "Ask every time",
+            "full" => "Aprobación total (automática)",
+            "rules" => "Preguntar, con reglas permanentes",
+            _ => "Preguntar siempre",
         }
     }
 
@@ -1565,27 +1806,27 @@ impl App {
         };
         ui.horizontal(|ui| {
             for (mode, label) in [
-                ("ask", "Ask every time"),
-                ("rules", "Always-allow rules"),
-                ("full", "Full approval"),
+                ("ask", "Preguntar siempre"),
+                ("rules", "Reglas de permiso permanente"),
+                ("full", "Aprobación total"),
             ] {
                 let selected = current == mode;
                 let button =
                     egui::Button::new(egui::RichText::new(label).size(14.0).color(if selected {
-                        CARD
+                        pal().card
                     } else {
-                        INK
+                        pal().ink
                     }))
                     .fill(if selected {
                         if mode == "full" {
-                            RED
+                            pal().red
                         } else {
-                            ACCENT
+                            pal().accent
                         }
                     } else {
-                        CARD
+                        pal().card
                     })
-                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .stroke(egui::Stroke::new(1.0, pal().border))
                     .corner_radius(10.0)
                     .min_size(egui::vec2(0.0, 38.0));
                 if ui.add(button).clicked() && !selected {
@@ -1599,7 +1840,7 @@ impl App {
                     }
                     if self.save() {
                         self.message = Some((
-                            format!("Permissions: {}", Self::permission_mode_label(mode)),
+                            format!("Permisos: {}", Self::permission_mode_label(mode)),
                             false,
                         ));
                         self.restart_server();
@@ -1609,275 +1850,187 @@ impl App {
         });
         ui.add_space(8.0);
         ui.label(muted_text(match current.as_str() {
-            "full" => "Your Muse writes, edits and deletes automatically, without asking. The allow-list, automatic backups, trash, full audit log and Pause still apply — full approval never jumps the allow-list.",
-            "rules" => "Your Muse asks before each change, unless an always-allow rule below covers that kind of action in that project.",
-            _ => "Your Muse proposes every write, edit and delete; nothing changes until you approve it in Approvals.",
+            "full" => "Tu Muse escribe, edita y borra automáticamente, sin preguntar. La lista autorizada, las copias automáticas, la papelera, el registro completo y la pausa siguen aplicando: la aprobación total nunca salta la lista autorizada.",
+            "rules" => "Tu Muse pregunta antes de cada cambio, salvo que una regla permanente cubra ese tipo de acción en ese proyecto.",
+            _ => "Tu Muse propone cada escritura, edición y borrado; nada cambia hasta que lo apruebes en Aprobaciones.",
         }));
     }
 
-    fn chat_page(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            icon_label(ui, ph::CHAT_CIRCLE_TEXT, 26.0, ACCENT);
-            ui.label(serif("Chat with your Muse", 28.0));
-        });
-        ui.add_space(6.0);
-        ui.label(muted_text(
-            "Write orders here. Your Muse reads them over your private Tailscale network and answers in this chat. File changes still follow your permission settings in Approvals.",
-        ));
-        ui.add_space(16.0);
-
-        ui.horizontal_top(|ui| {
-            // Chat list
-            egui::Frame::new()
-                .fill(CARD)
-                .stroke(egui::Stroke::new(1.0, BORDER))
-                .corner_radius(16.0)
-                .inner_margin(egui::Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_width(220.0);
-                    if primary_button(ui, &format!("{}  New chat", ph::PLUS)).clicked() {
-                        match create_chat(&self.config_path, None) {
-                            Ok(chat) => {
-                                self.active_chat = Some(chat.id);
-                                self.last_chats_read =
-                                    Instant::now() - Duration::from_secs(10);
-                                self.refresh_chats();
-                            }
-                            Err(e) => {
-                                self.message =
-                                    Some((format!("Could not create chat: {e:#}"), true));
-                            }
-                        }
-                    }
-                    ui.add_space(10.0);
-                    let chats: Vec<(String, String, usize)> = self
-                        .chats
-                        .iter()
-                        .rev()
-                        .map(|c| {
-                            (
-                                c.id.clone(),
-                                c.title.clone(),
-                                c.messages
-                                    .iter()
-                                    .filter(|m| {
-                                        m.role == ChatRole::User
-                                            && m.status != OrderStatus::Done
-                                    })
-                                    .count(),
+    /// Rounded composer with the send button inside, like Claude.
+    fn composer(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::new()
+            .fill(pal().card)
+            .stroke(egui::Stroke::new(1.0, pal().border))
+            .corner_radius(18.0)
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                let edit = ui.add(
+                    egui::TextEdit::multiline(&mut self.chat_input)
+                        .hint_text("Dile a tu Muse qué hacer…")
+                        .desired_rows(2)
+                        .desired_width(f32::INFINITY)
+                        .frame(egui::Frame::NONE),
+                );
+                let send_shortcut = edit.has_focus()
+                    && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::Enter));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Ctrl+Intro para enviar")
+                            .size(11.5)
+                            .color(pal().muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let send = ui.add(
+                            egui::Button::new(
+                                egui::RichText::new(ph::ARROW_UP)
+                                    .size(16.0)
+                                    .color(pal().on_accent),
                             )
-                        })
-                        .collect();
-                    if chats.is_empty() {
-                        ui.label(muted_text("No chats yet."));
-                    }
-                    egui::ScrollArea::vertical()
-                        .id_salt("chat_list")
-                        .max_height(460.0)
-                        .show(ui, |ui| {
-                            for (id, title, pending) in chats {
-                                let selected = self.active_chat.as_deref() == Some(id.as_str());
-                                let label = if pending > 0 {
-                                    format!("{title}  ({pending})")
-                                } else {
-                                    title
-                                };
-                                let button = egui::Button::new(
-                                    egui::RichText::new(label).size(14.0).color(if selected {
-                                        CARD
-                                    } else {
-                                        INK
-                                    }),
-                                )
-                                .fill(if selected { ACCENT } else { CARD })
-                                .stroke(egui::Stroke::new(1.0, BORDER))
-                                .corner_radius(10.0);
-                                ui.horizontal(|ui| {
-                                    if ui.add(button).clicked() {
-                                        self.active_chat = Some(id.clone());
-                                    }
-                                    if quiet_button(ui, ph::TRASH).clicked() {
-                                        self.confirm_delete_chat = Some(id.clone());
-                                    }
-                                });
-                                ui.add_space(4.0);
-                            }
-                        });
-                    if let Some(id) = self.confirm_delete_chat.clone() {
-                        ui.add_space(8.0);
-                        ui.label(
-                            egui::RichText::new("Delete this chat?").color(AMBER),
+                            .fill(pal().accent)
+                            .corner_radius(16.0)
+                            .min_size(egui::vec2(32.0, 32.0)),
                         );
-                        ui.horizontal(|ui| {
-                            if secondary_button(ui, "Yes, delete").clicked() {
-                                match delete_chat(&self.config_path, &id) {
-                                    Ok(()) => {
-                                        if self.active_chat.as_deref() == Some(id.as_str()) {
-                                            self.active_chat = None;
-                                        }
-                                        self.message = Some(("Chat deleted.".into(), false));
-                                    }
-                                    Err(e) => {
-                                        self.message =
-                                            Some((format!("Could not delete: {e:#}"), true));
-                                    }
-                                }
-                                self.confirm_delete_chat = None;
-                                self.last_chats_read =
-                                    Instant::now() - Duration::from_secs(10);
-                                self.refresh_chats();
-                            }
-                            if quiet_button(ui, "Cancel").clicked() {
-                                self.confirm_delete_chat = None;
-                            }
-                        });
-                    }
+                        if send.clicked() || send_shortcut {
+                            self.send_chat_message();
+                        }
+                    });
                 });
-            ui.add_space(14.0);
+            });
+    }
 
-            // Conversation + composer
+    fn chat_page(&mut self, ui: &mut egui::Ui) {
+        let active = self
+            .active_chat
+            .as_ref()
+            .and_then(|id| self.chats.iter().find(|c| &c.id == id).cloned());
+        let is_empty = active
+            .as_ref()
+            .map(|c| c.messages.is_empty())
+            .unwrap_or(true);
+        // Centered column, Claude width.
+        let width = ui.available_width().min(760.0);
+        let margin = ((ui.available_width() - width) / 2.0).max(0.0);
+        ui.horizontal(|ui| {
+            ui.add_space(margin);
             ui.vertical(|ui| {
-                ui.set_width((ui.available_width() - 270.0).max(340.0));
-                let active = self
-                    .active_chat
-                    .as_ref()
-                    .and_then(|id| self.chats.iter().find(|c| &c.id == id).cloned());
-                egui::Frame::new()
-                    .fill(CARD)
-                    .stroke(egui::Stroke::new(1.0, BORDER))
-                    .corner_radius(16.0)
-                    .inner_margin(egui::Margin::same(18))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt("chat_messages")
-                            .max_height(430.0)
-                            .stick_to_bottom(true)
-                            .show(ui, |ui| {
-                                match &active {
-                                    None => {
-                                        ui.label(muted_text(
-                                            "Start a new chat and tell your Muse what to do, for example: “Create a project called MiJuego and a README”.",
-                                        ));
-                                    }
-                                    Some(chat) if chat.messages.is_empty() => {
-                                        ui.label(muted_text(
-                                            "No messages yet. Write your first order below.",
-                                        ));
-                                    }
-                                    Some(chat) => {
-                                        for message in &chat.messages {
-                                            let (who, glyph, color) = match message.role {
-                                                ChatRole::User => ("You", ph::USER, ACCENT),
-                                                ChatRole::Muse => {
-                                                    ("Your Muse", ph::SPARKLE, GREEN)
-                                                }
-                                            };
-                                            ui.horizontal(|ui| {
-                                                icon_label(ui, glyph, 16.0, color);
+                ui.set_width(width);
+                if is_empty {
+                    // New chat: big centered greeting + composer.
+                    ui.add_space((ui.available_height() * 0.28).max(40.0));
+                    ui.vertical_centered(|ui| {
+                        let (rect, _) =
+                            ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                        draw_mark(ui.painter(), rect.center(), 15.0);
+                        ui.add_space(10.0);
+                        ui.label(serif("Hola, Dani", 32.0));
+                        ui.add_space(6.0);
+                        ui.label(muted_text(
+                            "Pídeme lo que sea: crear un proyecto, un archivo, corregir código…",
+                        ));
+                    });
+                    ui.add_space(24.0);
+                    self.composer(ui);
+                } else {
+                    let chat = active.expect("non-empty chat");
+                    let composer_height = 118.0;
+                    let history_height =
+                        (ui.available_height() - composer_height - 12.0).max(120.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("chat_messages")
+                        .max_height(history_height)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            ui.set_width(width - 8.0);
+                            for message in &chat.messages {
+                                match message.role {
+                                    ChatRole::User => {
+                                        // Dani: soft bubble, right aligned.
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::TOP),
+                                            |ui| {
+                                                egui::Frame::new()
+                                                    .fill(pal().bubble)
+                                                    .corner_radius(16.0)
+                                                    .inner_margin(egui::Margin::same(12))
+                                                    .show(ui, |ui| {
+                                                        ui.set_max_width(width * 0.72);
+                                                        ui.label(body(&message.text));
+                                                    });
+                                            },
+                                        );
+                                        let (label, color) = match message.status {
+                                            OrderStatus::Pending => ("Pendiente", pal().amber),
+                                            OrderStatus::InProgress => ("En curso", pal().accent),
+                                            OrderStatus::Done => ("Hecho", pal().green),
+                                        };
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::TOP),
+                                            |ui| {
                                                 ui.label(
-                                                    egui::RichText::new(who)
-                                                        .size(13.5)
-                                                        .strong()
+                                                    egui::RichText::new(label)
+                                                        .size(11.5)
                                                         .color(color),
                                                 );
-                                                if message.role == ChatRole::User {
-                                                    let (label, chip_color) = match message.status
-                                                    {
-                                                        OrderStatus::Pending => {
-                                                            ("Pending", AMBER)
-                                                        }
-                                                        OrderStatus::InProgress => {
-                                                            ("In progress", ACCENT)
-                                                        }
-                                                        OrderStatus::Done => ("Done", GREEN),
-                                                    };
-                                                    ui.label(
-                                                        egui::RichText::new(label)
-                                                            .size(12.0)
-                                                            .color(chip_color),
-                                                    );
-                                                }
-                                            });
+                                            },
+                                        );
+                                    }
+                                    ChatRole::Muse => {
+                                        // Ela: plain text, left, no card.
+                                        ui.horizontal_top(|ui| {
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(22.0, 22.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            draw_mark(ui.painter(), rect.center(), 8.0);
                                             ui.label(body(&message.text));
-                                            ui.add_space(12.0);
-                                        }
+                                        });
                                     }
                                 }
-                            });
-                    });
-                ui.add_space(12.0);
-                // Composer: the chat box.
-                egui::Frame::new()
-                    .fill(CARD)
-                    .stroke(egui::Stroke::new(1.0, BORDER))
-                    .corner_radius(16.0)
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        let edit = ui.add(
-                            egui::TextEdit::multiline(&mut self.chat_input)
-                                .hint_text("Tell your Muse what to do…  (Ctrl+Enter to send)")
-                                .desired_rows(3)
-                                .desired_width(f32::INFINITY),
-                        );
-                        let send_shortcut = edit.has_focus()
-                            && ui.input(|i| {
-                                i.modifiers.command && i.key_pressed(egui::Key::Enter)
-                            });
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            ui.label(muted_text(
-                                "Orders wait here until your Muse reads them.",
-                            ));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if primary_button(
-                                        ui,
-                                        &format!("{}  Send", ph::PAPER_PLANE_RIGHT),
-                                    )
-                                    .clicked()
-                                        || send_shortcut
-                                    {
-                                        self.send_chat_message();
-                                    }
-                                },
-                            );
+                                ui.add_space(10.0);
+                            }
                         });
-                    });
+                    ui.add_space(8.0);
+                    self.composer(ui);
+                }
+                self.message_line(ui);
             });
         });
-        self.message_line(ui);
     }
 
     fn projects_page(&mut self, ui: &mut egui::Ui) {
-        ui.label(serif("Projects", 28.0));
+        page_title(ui, "Proyectos");
         ui.add_space(6.0);
         ui.label(muted_text(
-            "Folders your Muse can see and work in. Everything else on this PC stays private.",
+            "Carpetas que tu Muse puede ver y en las que puede trabajar. Todo lo demás en este PC sigue privado.",
         ));
-        ui.add_space(20.0);
+        ui.add_space(12.0);
 
         let roots: Vec<PathBuf> = self.config.allowed_roots.clone();
         if roots.is_empty() {
             card(ui, |ui| {
-                ui.label(muted_text("No projects yet. Add your first one below."));
+                ui.label(muted_text("Sin proyectos todavía. Añade el primero abajo."));
             });
         }
         for (i, root) in roots.iter().enumerate() {
             let root_clone = root.clone();
             card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    icon_label(ui, ph::FOLDER, 22.0, ACCENT);
+                    icon_label(ui, ph::FOLDER, 22.0, pal().accent);
                     let name = root
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_else(|| root.display().to_string());
-                    ui.label(egui::RichText::new(name).size(17.0).strong().color(INK));
+                    ui.label(
+                        egui::RichText::new(name)
+                            .size(17.0)
+                            .strong()
+                            .color(pal().ink),
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if quiet_button(ui, "Remove").clicked() {
+                        if quiet_button(ui, "Retirar").clicked() {
                             self.confirm_remove = Some(i);
                         }
-                        if primary_button(ui, "Open in editor").clicked() {
+                        if primary_button(ui, "Abrir en el editor").clicked() {
                             self.open_project(root_clone.clone());
                         }
                     });
@@ -1891,31 +2044,31 @@ impl App {
                 {
                     if let Some(dt) = chrono::DateTime::from_timestamp(*ts, 0) {
                         ui.label(muted_text(&format!(
-                            "Last opened {}",
+                            "Abierto por última vez {}",
                             dt.format("%d/%m/%Y %H:%M")
                         )));
                     }
                 }
                 ui.add_space(10.0);
-                ui.label(muted_text("Permissions for this project:"));
+                ui.label(muted_text("Permisos de este proyecto:"));
                 ui.add_space(6.0);
                 self.permission_picker(ui, Some(root));
                 if self.confirm_remove == Some(i) {
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("Remove this project from the allow-list?")
-                                .color(AMBER),
+                            egui::RichText::new("¿Retirar este proyecto de la lista autorizada?")
+                                .color(pal().amber),
                         );
-                        if secondary_button(ui, "Yes, remove").clicked() {
+                        if secondary_button(ui, "Sí, retirar").clicked() {
                             self.config.remove_root(i);
                             self.confirm_remove = None;
                             if self.save() {
-                                self.message = Some(("Project removed.".into(), false));
+                                self.message = Some(("Proyecto retirado.".into(), false));
                                 self.restart_server();
                             }
                         }
-                        if quiet_button(ui, "Cancel").clicked() {
+                        if quiet_button(ui, "Cancelar").clicked() {
                             self.confirm_remove = None;
                         }
                     });
@@ -1924,9 +2077,9 @@ impl App {
         }
 
         card(ui, |ui| {
-            card_title(ui, "New project");
+            card_title(ui, "Proyecto nuevo");
             ui.label(muted_text(
-                "Create a fresh folder for a new project and authorize it in one step.",
+                "Crea una carpeta nueva para un proyecto y autorízala en un paso.",
             ));
             ui.add_space(10.0);
             if secondary_button(
@@ -1941,12 +2094,12 @@ impl App {
             }
             if let Some(parent) = self.new_project_parent.clone() {
                 ui.add_space(10.0);
-                ui.label(muted_text(&format!("Inside: {}", parent.display())));
+                ui.label(muted_text(&format!("Dentro de: {}", parent.display())));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add(
                         egui::TextEdit::singleline(&mut self.new_project_name)
-                            .hint_text("Project name, e.g. MiJuego")
+                            .hint_text("Nombre del proyecto, p. ej. MiJuego")
                             .desired_width(300.0),
                     );
                     if primary_button(ui, &format!("{}  Create project", ph::PLUS)).clicked() {
@@ -1954,8 +2107,10 @@ impl App {
                         if name.is_empty()
                             || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
                         {
-                            self.message =
-                                Some(("Give the project a plain folder name.".into(), true));
+                            self.message = Some((
+                                "Dale al proyecto un nombre de carpeta simple.".into(),
+                                true,
+                            ));
                         } else {
                             let target = parent.join(&name);
                             match std::fs::create_dir_all(&target) {
@@ -1969,12 +2124,12 @@ impl App {
                                 }
                                 Err(e) => {
                                     self.message =
-                                        Some((format!("Could not create project: {e}"), true));
+                                        Some((format!("No se pudo crear el proyecto: {e}"), true));
                                 }
                             }
                         }
                     }
-                    if quiet_button(ui, "Cancel").clicked() {
+                    if quiet_button(ui, "Cancelar").clicked() {
                         self.new_project_parent = None;
                     }
                 });
@@ -1982,7 +2137,7 @@ impl App {
         });
 
         card(ui, |ui| {
-            card_title(ui, "Add an existing project");
+            card_title(ui, "Añadir un proyecto existente");
             if primary_button(ui, &format!("{}  Choose folder", ph::FOLDER_OPEN)).clicked() {
                 self.pick_folder();
             }
@@ -1996,7 +2151,7 @@ impl App {
                         .desired_width(420.0),
                 );
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                if secondary_button(ui, "Add").clicked() || enter {
+                if secondary_button(ui, "Añadir").clicked() || enter {
                     let input = self.folder_input.clone();
                     self.add_folder(&input);
                 }
@@ -2052,13 +2207,13 @@ impl App {
                                 ))
                                 .size(14.0)
                                 .color(if selected {
-                                    ACCENT
+                                    pal().accent
                                 } else {
-                                    INK
+                                    pal().ink
                                 }),
                             )
                             .fill(if selected {
-                                ACCENT_SOFT
+                                pal().accent_soft
                             } else {
                                 egui::Color32::TRANSPARENT
                             })
@@ -2073,7 +2228,7 @@ impl App {
                         egui::Button::new(
                             egui::RichText::new(format!("{}  {name}", ph::FILE_TEXT))
                                 .size(14.0)
-                                .color(INK),
+                                .color(pal().ink),
                         )
                         .fill(egui::Color32::TRANSPARENT)
                         .corner_radius(8.0),
@@ -2102,8 +2257,8 @@ impl App {
             }
         }
         ui.horizontal(|ui| {
-            ui.label(serif("Editor", 28.0));
-            ui.add_space(16.0);
+            page_title(ui, "Editor");
+            ui.add_space(10.0);
             for root in &roots {
                 let name = root
                     .file_name()
@@ -2117,7 +2272,7 @@ impl App {
         });
         ui.add_space(12.0);
         let Some(project) = self.editor_project.clone() else {
-            ui.label(muted_text("Add a project first, in Projects."));
+            ui.label(muted_text("Añade primero un proyecto, en Proyectos."));
             return;
         };
 
@@ -2125,12 +2280,12 @@ impl App {
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.file_filter)
-                    .hint_text("Filter files by name")
+                    .hint_text("Filtrar archivos por nombre")
                     .desired_width(220.0),
             );
             ui.add(
                 egui::TextEdit::singleline(&mut self.text_search)
-                    .hint_text("Search text in project")
+                    .hint_text("Buscar texto en el proyecto")
                     .desired_width(240.0),
             );
             if secondary_button(ui, &format!("{}  Search", ph::MAGNIFYING_GLASS)).clicked()
@@ -2178,10 +2333,10 @@ impl App {
         if let Some(action) = self.file_action.clone() {
             ui.add_space(8.0);
             let (label, dir) = match &action {
-                FileAction::NewFile(dir) => ("New file name:", dir.clone()),
-                FileAction::NewFolder(dir) => ("New folder name:", dir.clone()),
+                FileAction::NewFile(dir) => ("Nombre del archivo nuevo:", dir.clone()),
+                FileAction::NewFolder(dir) => ("Nombre de la carpeta nueva:", dir.clone()),
                 FileAction::Rename(path) => (
-                    "Rename to:",
+                    "Renombrar a:",
                     path.parent().map(|d| d.to_path_buf()).unwrap_or_default(),
                 ),
             };
@@ -2191,7 +2346,7 @@ impl App {
                 if primary_button(ui, &format!("{}  Done", ph::CHECK)).clicked() {
                     self.apply_file_action(action.clone());
                 }
-                if quiet_button(ui, "Cancel").clicked() {
+                if quiet_button(ui, "Cancelar").clicked() {
                     self.file_action = None;
                 }
             });
@@ -2200,14 +2355,17 @@ impl App {
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    egui::RichText::new(format!("Move {} to the app trash?", target.display()))
-                        .color(AMBER),
+                    egui::RichText::new(format!(
+                        "¿Mover {} a la papelera de la app?",
+                        target.display()
+                    ))
+                    .color(pal().amber),
                 );
-                if secondary_button(ui, "Yes, move to trash").clicked() {
+                if secondary_button(ui, "Sí, mover a la papelera").clicked() {
                     self.delete_to_trash(target);
                     self.confirm_delete_path = None;
                 }
-                if quiet_button(ui, "Cancel").clicked() {
+                if quiet_button(ui, "Cancelar").clicked() {
                     self.confirm_delete_path = None;
                 }
             });
@@ -2237,8 +2395,8 @@ impl App {
         ui.horizontal_top(|ui| {
             // File tree
             egui::Frame::new()
-                .fill(CARD)
-                .stroke(egui::Stroke::new(1.0, BORDER))
+                .fill(pal().card)
+                .stroke(egui::Stroke::new(1.0, pal().border))
                 .corner_radius(16.0)
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
@@ -2272,7 +2430,9 @@ impl App {
             ui.vertical(|ui| {
                 ui.set_width((ui.available_width() - 290.0).max(320.0));
                 if self.open_files.is_empty() {
-                    ui.label(muted_text("Open a file from the tree to start editing."));
+                    ui.label(muted_text(
+                        "Abre un archivo del árbol para empezar a editar.",
+                    ));
                 } else {
                     ui.horizontal_wrapped(|ui| {
                         let mut close: Option<usize> = None;
@@ -2287,13 +2447,13 @@ impl App {
                             let selected = i == self.active_tab;
                             let button = egui::Button::new(
                                 egui::RichText::new(label).size(13.5).color(if selected {
-                                    CARD
+                                    pal().card
                                 } else {
-                                    INK
+                                    pal().ink
                                 }),
                             )
-                            .fill(if selected { ACCENT } else { CARD })
-                            .stroke(egui::Stroke::new(1.0, BORDER))
+                            .fill(if selected { pal().accent } else { pal().card })
+                            .stroke(egui::Stroke::new(1.0, pal().border))
                             .corner_radius(9.0);
                             if ui.add(button).clicked() {
                                 self.active_tab = i;
@@ -2315,9 +2475,9 @@ impl App {
                             ui.label(muted_text(&file.path.display().to_string()));
                             if file.content != file.saved {
                                 ui.label(
-                                    egui::RichText::new("Unsaved changes — Ctrl+S to save")
+                                    egui::RichText::new("Cambios sin guardar: Ctrl+S para guardar")
                                         .size(13.5)
-                                        .color(AMBER),
+                                        .color(pal().amber),
                                 );
                             }
                         });
@@ -2327,7 +2487,11 @@ impl App {
                         let syntax = syntax_for(&file.path);
                         static THEME: std::sync::LazyLock<egui_code_editor::Color32Theme> =
                             std::sync::LazyLock::new(|| {
-                                egui_code_editor::ColorTheme::GITHUB_LIGHT.into()
+                                if is_dark() {
+                                    egui_code_editor::ColorTheme::GITHUB_DARK.into()
+                                } else {
+                                    egui_code_editor::ColorTheme::GITHUB_LIGHT.into()
+                                }
                             });
                         egui_code_editor::CodeEditor::default()
                             .id_source(format!("editor-{}", file.path.display()))
@@ -2349,14 +2513,14 @@ impl App {
     }
 
     fn approvals_page(&mut self, ui: &mut egui::Ui) {
-        ui.label(serif("Approvals", 28.0));
+        page_title(ui, "Aprobaciones");
         ui.add_space(6.0);
         ui.label(muted_text(
-            "Changes your Muse proposes. Nothing is written until you approve it here.",
+            "Cambios que propone tu Muse. Nada se escribe hasta que lo apruebes aquí.",
         ));
         ui.add_space(12.0);
         card(ui, |ui| {
-            card_title(ui, "Permissions");
+            card_title(ui, "Permisos");
             self.permission_picker(ui, None);
         });
 
@@ -2368,7 +2532,7 @@ impl App {
             .collect();
         if pending.is_empty() {
             card(ui, |ui| {
-                ui.label(muted_text("No pending proposals. When your Muse wants to write, edit or delete, it will ask here first."));
+                ui.label(muted_text("Sin propuestas pendientes. Cuando tu Muse quiera escribir, editar o borrar, te lo pedirá aquí primero."));
             });
         }
         for proposal in &pending {
@@ -2376,16 +2540,16 @@ impl App {
             card(ui, |ui| {
                 ui.horizontal(|ui| {
                     let kind_label = match proposal.kind {
-                        ProposalKind::Write => "Write",
-                        ProposalKind::Edit => "Edit",
-                        ProposalKind::Delete => "Delete",
-                        ProposalKind::Command => "Run command",
+                        ProposalKind::Write => "Escribir",
+                        ProposalKind::Edit => "Editar",
+                        ProposalKind::Delete => "Eliminar",
+                        ProposalKind::Command => "Ejecutar comando",
                     };
                     ui.label(
                         egui::RichText::new(format!("{kind_label} — {}", proposal.summary))
                             .size(16.0)
                             .strong()
-                            .color(INK),
+                            .color(pal().ink),
                     );
                 });
                 ui.label(muted_text(&proposal.path.display().to_string()));
@@ -2393,24 +2557,24 @@ impl App {
                     if let Some(command) = &proposal.command {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            icon_label(ui, ph::TERMINAL_WINDOW, 18.0, ACCENT);
+                            icon_label(ui, ph::TERMINAL_WINDOW, 18.0, pal().accent);
                             ui.label(
                                 egui::RichText::new(command)
                                     .monospace()
                                     .size(14.0)
                                     .strong()
-                                    .color(INK),
+                                    .color(pal().ink),
                             );
                         });
                         ui.label(muted_text(
-                            "Runs on this PC in the folder above, with a timeout. Output is captured and recorded.",
+                            "Se ejecuta en este PC en la carpeta de arriba, con límite de tiempo. La salida se captura y se registra.",
                         ));
                     }
                 }
                 ui.add_space(10.0);
                 egui::Frame::new()
-                    .fill(BG)
-                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .fill(pal().bg)
+                    .stroke(egui::Stroke::new(1.0, pal().border))
                     .corner_radius(12.0)
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
@@ -2420,11 +2584,11 @@ impl App {
                             .show(ui, |ui| {
                                 for line in proposal.diff.lines() {
                                     let color = if line.starts_with("+ ") {
-                                        GREEN
+                                        pal().green
                                     } else if line.starts_with("- ") {
-                                        RED
+                                        pal().red
                                     } else {
-                                        MUTED
+                                        pal().muted
                                     };
                                     ui.label(
                                         egui::RichText::new(line)
@@ -2441,10 +2605,10 @@ impl App {
                         match approve_proposal(&self.config, &self.config_path, &proposal.id) {
                             Ok(_) => {
                                 self.message =
-                                    Some((format!("Applied: {}", proposal.summary), false));
+                                    Some((format!("Aplicado: {}", proposal.summary), false));
                             }
                             Err(e) => {
-                                self.message = Some((format!("Could not apply: {e:#}"), true));
+                                self.message = Some((format!("No se pudo aplicar: {e:#}"), true));
                             }
                         }
                         self.last_proposals_read = Instant::now() - Duration::from_secs(10);
@@ -2454,16 +2618,16 @@ impl App {
                         match reject_proposal(&self.config, &self.config_path, &proposal.id) {
                             Ok(_) => {
                                 self.message =
-                                    Some((format!("Denied: {}", proposal.summary), false));
+                                    Some((format!("Denegado: {}", proposal.summary), false));
                             }
                             Err(e) => {
-                                self.message = Some((format!("Could not deny: {e:#}"), true));
+                                self.message = Some((format!("No se pudo denegar: {e:#}"), true));
                             }
                         }
                         self.last_proposals_read = Instant::now() - Duration::from_secs(10);
                         self.refresh_proposals();
                     }
-                    if quiet_button(ui, "Always allow this").clicked() {
+                    if quiet_button(ui, "Permitir siempre esto").clicked() {
                         // Rule: this kind of action, in this project.
                         let kind_str = match proposal.kind {
                             ProposalKind::Write => "write",
@@ -2493,12 +2657,12 @@ impl App {
                         match approve_proposal(&self.config, &self.config_path, &proposal.id) {
                             Ok(_) => {
                                 self.message = Some((
-                                    "Applied, and this kind of change will not ask again in this project. Revoke it in Settings.".into(),
+                                    "Aplicado, y este tipo de cambio no volverá a preguntar en este proyecto. Revócalo en Ajustes.".into(),
                                     false,
                                 ));
                             }
                             Err(e) => {
-                                self.message = Some((format!("Could not apply: {e:#}"), true));
+                                self.message = Some((format!("No se pudo aplicar: {e:#}"), true));
                             }
                         }
                         self.last_proposals_read = Instant::now() - Duration::from_secs(10);
@@ -2519,16 +2683,16 @@ impl App {
             .collect();
         if !history.is_empty() {
             ui.add_space(6.0);
-            ui.label(serif("Change history", 22.0));
+            ui.label(serif("Historial de cambios", 22.0));
             ui.add_space(10.0);
             card(ui, |ui| {
                 for item in &history {
                     ui.horizontal(|ui| {
                         let (label, color) = match item.status {
-                            ProposalStatus::Applied => ("Applied", GREEN),
-                            ProposalStatus::Rejected => ("Denied / undone", MUTED),
-                            ProposalStatus::Failed => ("Failed", RED),
-                            ProposalStatus::Pending => ("Pending", AMBER),
+                            ProposalStatus::Applied => ("Aplicado", pal().green),
+                            ProposalStatus::Rejected => ("Denegado / deshecho", pal().muted),
+                            ProposalStatus::Failed => ("Falló", pal().red),
+                            ProposalStatus::Pending => ("Pendiente", pal().amber),
                         };
                         ui.label(egui::RichText::new(label).size(13.5).color(color));
                         ui.label(body(&item.summary));
@@ -2544,7 +2708,7 @@ impl App {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if quiet_button(ui, "Undo").clicked() {
+                                    if quiet_button(ui, "Deshacer").clicked() {
                                         match undo_proposal(
                                             &self.config,
                                             &self.config_path,
@@ -2552,13 +2716,15 @@ impl App {
                                         ) {
                                             Ok(_) => {
                                                 self.message = Some((
-                                                    format!("Undone: {}", item.summary),
+                                                    format!("Deshecho: {}", item.summary),
                                                     false,
                                                 ));
                                             }
                                             Err(e) => {
-                                                self.message =
-                                                    Some((format!("Could not undo: {e:#}"), true));
+                                                self.message = Some((
+                                                    format!("No se pudo deshacer: {e:#}"),
+                                                    true,
+                                                ));
                                             }
                                         }
                                         self.last_proposals_read =
@@ -2577,20 +2743,20 @@ impl App {
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
-        ui.label(serif("Settings", 28.0));
-        ui.add_space(20.0);
+        page_title(ui, "Ajustes");
+        ui.add_space(12.0);
 
         // Token: hidden unless explicitly revealed, with a warning.
         card(ui, |ui| {
-            card_title(ui, "Your token");
+            card_title(ui, "Tu token");
             ui.label(muted_text(
-                "The key your Muse uses to connect. Treat it like a password: enter it only in the secure card your Muse shows you, never in chat or screenshots.",
+                "La clave que usa tu Muse para conectar. Trátala como una contraseña: métela solo en la tarjeta segura que te muestre tu Muse, nunca en el chat ni en capturas.",
             ));
             ui.add_space(12.0);
             if self.show_token {
                 egui::Frame::new()
-                    .fill(ACCENT_SOFT)
-                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .fill(pal().accent_soft)
+                    .stroke(egui::Stroke::new(1.0, pal().border))
                     .corner_radius(12.0)
                     .inner_margin(egui::Margin::same(14))
                     .show(ui, |ui| {
@@ -2598,16 +2764,16 @@ impl App {
                             egui::RichText::new(&self.config.token)
                                 .monospace()
                                 .size(13.0)
-                                .color(INK),
+                                .color(pal().ink),
                         );
                     });
                 ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(
-                        "Anyone who sees this can read your authorized folders. Hide it before sharing your screen.",
+                        "Quien vea esto puede leer tus carpetas autorizadas. Ocúltalo antes de compartir pantalla.",
                     )
                     .size(13.5)
-                    .color(AMBER),
+                    .color(pal().amber),
                 );
                 ui.add_space(10.0);
             }
@@ -2616,40 +2782,50 @@ impl App {
                     .copied_until
                     .map(|until| Instant::now() < until)
                     .unwrap_or(false);
-                let copy_label = if just_copied { "Copied" } else { "Copy token" };
+                let copy_label = if just_copied {
+                    "Copiado"
+                } else {
+                    "Copiar token"
+                };
                 if primary_button(ui, copy_label).clicked() {
                     self.copy_token();
                 }
-                let label = if self.show_token { "Hide" } else { "Show" };
+                let label = if self.show_token {
+                    "Ocultar"
+                } else {
+                    "Mostrar"
+                };
                 if secondary_button(ui, label).clicked() {
                     self.show_token = !self.show_token;
                 }
-                if quiet_button(ui, "Generate new token").clicked() {
+                if quiet_button(ui, "Generar token nuevo").clicked() {
                     self.confirm_token = true;
                 }
             });
             if self.confirm_token {
                 ui.add_space(12.0);
                 ui.label(
-                    egui::RichText::new("The old token will stop working immediately. Continue?")
-                        .color(AMBER),
+                    egui::RichText::new(
+                        "El token antiguo dejará de funcionar al momento. ¿Seguir?",
+                    )
+                    .color(pal().amber),
                 );
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if secondary_button(ui, "Yes, generate new").clicked() {
+                    if secondary_button(ui, "Sí, generar uno nuevo").clicked() {
                         self.config.regenerate_token();
                         self.confirm_token = false;
                         // New token stays hidden too; copy it, don't display it.
                         self.show_token = false;
                         if self.save() {
                             self.message = Some((
-                                "New token generated. Copy it and give it to your Muse.".into(),
+                                "Token nuevo generado. Cópialo y dáselo a tu Muse.".into(),
                                 false,
                             ));
                             self.restart_server();
                         }
                     }
-                    if quiet_button(ui, "Cancel").clicked() {
+                    if quiet_button(ui, "Cancelar").clicked() {
                         self.confirm_token = false;
                     }
                 });
@@ -2657,16 +2833,16 @@ impl App {
         });
 
         card(ui, |ui| {
-            card_title(ui, "Connection address");
+            card_title(ui, "Dirección de conexión");
             ui.label(muted_text(
                 "127.0.0.1 is this PC only — that is correct: Connect your Muse publishes it privately as https://this-pc.your-tailnet.ts.net through Tailscale serve. You do not need the 100.x address, and a Muse cannot use its saved token over a plain IP address.",
             ));
             if let Some(ip) = self.tailscale_ip.clone() {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    status_dot(ui, GREEN);
-                    ui.label(body(&format!("Tailscale detected: {ip}")));
-                    if secondary_button(ui, "Use this address").clicked() {
+                    status_dot(ui, pal().green);
+                    ui.label(body(&format!("Tailscale detectado: {ip}")));
+                    if secondary_button(ui, "Usar esta dirección").clicked() {
                         self.bind_input = format!("{ip}:8765");
                     }
                 });
@@ -2678,13 +2854,15 @@ impl App {
                         .font(egui::TextStyle::Monospace)
                         .desired_width(220.0),
                 );
-                if secondary_button(ui, "Save address").clicked() {
+                if secondary_button(ui, "Guardar dirección").clicked() {
                     match validate_bind(&self.bind_input) {
                         Ok(addr) => {
                             self.config.bind = addr.to_string();
                             if self.save() {
-                                self.message =
-                                    Some((format!("Listening address set to {addr}."), false));
+                                self.message = Some((
+                                    format!("Dirección de escucha puesta en {addr}."),
+                                    false,
+                                ));
                                 self.restart_server();
                             }
                         }
@@ -2698,25 +2876,25 @@ impl App {
                     egui::RichText::new(
                         "0.0.0.0 exposes the bridge to your whole local network. Keep 127.0.0.1 and connect through Tailscale instead.",
                     )
-                    .color(RED),
+                    .color(pal().red),
                 );
             }
         });
 
         card(ui, |ui| {
-            card_title(ui, "Permissions");
+            card_title(ui, "Permisos");
             self.permission_picker(ui, None);
             ui.add_space(14.0);
             ui.label(
-                egui::RichText::new("Always-allow rules")
+                egui::RichText::new("Reglas de permiso permanente")
                     .size(15.0)
                     .strong()
-                    .color(INK),
+                    .color(pal().ink),
             );
             ui.add_space(6.0);
             if self.config.always_allow.is_empty() {
                 ui.label(muted_text(
-                    "None yet. Use \u{201c}Always allow this\u{201d} on a proposal to add one.",
+                    "Ninguna todavía. Usa «Permitir siempre esto» en una propuesta para añadir una.",
                 ));
             } else {
                 let rules = self.config.always_allow.clone();
@@ -2724,11 +2902,11 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(body(&format!("{} in {}", rule.kind, rule.root.display())));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if quiet_button(ui, "Revoke").clicked() {
+                            if quiet_button(ui, "Revocar").clicked() {
                                 self.config.always_allow.remove(i);
                                 let _ = self.save();
                                 self.restart_server();
-                                self.message = Some(("Rule revoked.".into(), false));
+                                self.message = Some(("Regla revocada.".into(), false));
                             }
                         });
                     });
@@ -2737,12 +2915,122 @@ impl App {
             }
             ui.add_space(10.0);
             ui.label(muted_text(
-                "Backups, trash, proposals and the audit log live next to your config, outside the install folder, so updates never touch them.",
+                "Copias de seguridad, papelera, propuestas y registro viven junto a tu configuración, fuera de la carpeta de instalación, para que las actualizaciones no los toquen.",
             ));
         });
 
         card(ui, |ui| {
-            card_title(ui, "About");
+            card_title(ui, "Apariencia");
+            ui.horizontal(|ui| {
+                for (value, label) in [("dark", "Oscuro"), ("light", "Claro")] {
+                    let selected = self.config.theme == value;
+                    let button = egui::Button::new(
+                        egui::RichText::new(label).size(13.5).color(if selected {
+                            pal().on_accent
+                        } else {
+                            pal().ink
+                        }),
+                    )
+                    .fill(if selected { pal().accent } else { pal().card })
+                    .stroke(egui::Stroke::new(1.0, pal().border))
+                    .corner_radius(8.0)
+                    .min_size(egui::vec2(0.0, 32.0));
+                    if ui.add(button).clicked() && !selected {
+                        self.config.theme = value.to_string();
+                        let _ = self.save();
+                    }
+                }
+            });
+            ui.label(muted_text(
+                "Oscuro como Claude, o claro crema. Se aplica al momento y se recuerda.",
+            ));
+        });
+
+        card(ui, |ui| {
+            card_title(ui, "Conexión y arranque");
+            let mut auto = self.config.auto_connect;
+            if ui
+                .checkbox(&mut auto, "Conectar automáticamente al abrir")
+                .changed()
+            {
+                self.config.auto_connect = auto;
+                if auto {
+                    // Turning it back on also clears a remembered
+                    // manual disconnect and connects right away.
+                    self.config.user_disconnected = false;
+                }
+                if self.save() {
+                    self.message = Some((
+                        if auto {
+                            "Al abrir la app, tu Muse se conectará solo.".into()
+                        } else {
+                            "Conexión automática desactivada. Pulsa Conectar cada vez que abras la app.".into()
+                        },
+                        false,
+                    ));
+                    if auto {
+                        self.start_auto_connect();
+                    }
+                }
+            }
+            ui.label(muted_text(
+                "Con Tailscale conectado y una carpeta autorizada, abrir Muse Codex conecta solo. Si pulsas Desconectar se recuerda: no reconectará hasta que pulses Conectar otra vez.",
+            ));
+            ui.add_space(12.0);
+            let mut start_windows = self.config.start_with_windows;
+            if ui
+                .checkbox(&mut start_windows, "Arrancar con Windows")
+                .changed()
+            {
+                self.config.start_with_windows = start_windows;
+                match crate::autostart::apply(start_windows, self.config.start_minimized) {
+                    Ok(()) => {
+                        if self.save() {
+                            self.message = Some((
+                                if start_windows {
+                                    "Muse Codex arrancará cuando inicies sesión en Windows.".into()
+                                } else {
+                                    "Muse Codex ya no arrancará con Windows.".into()
+                                },
+                                false,
+                            ));
+                        }
+                    }
+                    Err(e) => {
+                        self.config.start_with_windows = !start_windows;
+                        self.message = Some((e, true));
+                    }
+                }
+            }
+            let mut minimized = self.config.start_minimized;
+            if ui
+                .add_enabled(
+                    self.config.start_with_windows,
+                    egui::Checkbox::new(
+                        &mut minimized,
+                        "Arrancar minimizado en la barra de tareas",
+                    ),
+                )
+                .changed()
+            {
+                self.config.start_minimized = minimized;
+                match crate::autostart::apply(true, minimized) {
+                    Ok(()) => {
+                        let _ = self.save();
+                    }
+                    Err(e) => {
+                        self.config.start_minimized = !minimized;
+                        self.message = Some((e, true));
+                    }
+                }
+            }
+            ui.label(muted_text(
+                "Entrada de arranque por usuario, sin administrador. Minimizado lo deja en la barra de tareas, a un clic; no hay icono de bandeja.",
+            ));
+        });
+
+        card(ui, |ui| {
+            card_title(ui, "Acerca de");
             ui.label(muted_text(&format!(
                 "Muse Codex v{}",
                 env!("CARGO_PKG_VERSION")
@@ -2751,7 +3039,9 @@ impl App {
                 "Config: {}",
                 self.config_path.display()
             )));
-            ui.label(muted_text("Open source: github.com/Sniper865/Muse-Codex"));
+            ui.label(muted_text(
+                "Código abierto: github.com/Sniper865/Muse-Codex",
+            ));
         });
         self.message_line(ui);
     }
@@ -2759,13 +3049,14 @@ impl App {
 
 fn step_badge(ui: &mut egui::Ui, number: &str) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
-    ui.painter().circle_filled(rect.center(), 13.0, ACCENT_SOFT);
+    ui.painter()
+        .circle_filled(rect.center(), 13.0, pal().accent_soft);
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
         number,
         egui::FontId::proportional(14.0),
-        ACCENT,
+        pal().accent,
     );
     ui.add_space(4.0);
 }
@@ -2784,6 +3075,18 @@ impl TunnelState {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        // Theme from config, applied live when changed in Settings.
+        let dark = self.config.theme != "light";
+        set_palette(dark);
+        if self.applied_theme != self.config.theme {
+            self.applied_theme = self.config.theme.clone();
+            apply_theme(ui.ctx(), dark);
+        }
+        if self.minimize_pending {
+            self.minimize_pending = false;
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
         self.poll_server();
         self.poll_tunnel();
         self.poll_tailscale();
@@ -2797,13 +3100,13 @@ impl eframe::App for App {
             egui::CentralPanel::default()
                 .frame(
                     egui::Frame::new()
-                        .fill(BG)
+                        .fill(pal().bg)
                         .inner_margin(egui::Margin::same(28)),
                 )
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         ui.vertical_centered(|ui| {
-                            ui.set_max_width(560.0);
+                            ui.set_max_width(520.0);
                             self.setup_page(ui);
                         });
                     });
@@ -2811,85 +3114,208 @@ impl eframe::App for App {
             return;
         }
 
+        // Narrow, clean sidebar like Claude: Nuevo, Buscar,
+        // Proyectos, then the chat/session list; small status text
+        // at the bottom. No big buttons, no cards.
         egui::Panel::left("sidebar")
             .resizable(false)
-            .default_size(232.0)
+            .default_size(240.0)
             .frame(
                 egui::Frame::new()
-                    .fill(SIDEBAR)
-                    .inner_margin(egui::Margin::same(16)),
+                    .fill(pal().sidebar)
+                    .inner_margin(egui::Margin::same(10)),
             )
             .show(ui, |ui| {
-                ui.add_space(10.0);
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-                    draw_mark(ui.painter(), rect.center(), 12.0);
-                    ui.label(serif("Muse Codex", 19.0));
+                        ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
+                    draw_mark(ui.painter(), rect.center(), 9.0);
+                    ui.label(serif("Muse Codex", 16.0));
                 });
-                ui.add_space(26.0);
-                let pending = self.pending_count();
-                let orders = self.pending_orders();
-                for (page, icon, label) in [
-                    (Page::Status, ph::HOUSE, "Home".to_string()),
-                    (
-                        Page::Chat,
-                        ph::CHAT_CIRCLE_TEXT,
-                        if orders > 0 {
-                            format!("Chat ({orders})")
-                        } else {
-                            "Chat".to_string()
-                        },
-                    ),
-                    (Page::Folders, ph::FOLDERS, "Projects".to_string()),
-                    (Page::Editor, ph::CODE, "Editor".to_string()),
-                    (
-                        Page::Approvals,
-                        ph::CHECK_CIRCLE,
-                        if pending > 0 {
-                            format!("Approvals ({pending})")
-                        } else {
-                            "Approvals".to_string()
-                        },
-                    ),
-                    (Page::Activity, ph::PULSE, "Activity".to_string()),
-                    (Page::Settings, ph::GEAR, "Settings".to_string()),
-                ] {
-                    if nav_item(ui, icon, &label, self.page == page) {
-                        self.page = page;
-                    }
-                    ui.add_space(4.0);
+                ui.add_space(14.0);
+                if side_row(ui, ph::PLUS, "Nuevo", false) {
+                    self.new_chat();
                 }
+                if side_row(ui, ph::MAGNIFYING_GLASS, "Buscar", self.show_chat_search) {
+                    self.show_chat_search = !self.show_chat_search;
+                    self.page = Page::Chat;
+                }
+                if self.show_chat_search {
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.chat_search)
+                            .hint_text("Buscar chats…")
+                            .desired_width(f32::INFINITY),
+                    );
+                }
+                if side_row(ui, ph::FOLDERS, "Proyectos", self.page == Page::Folders) {
+                    self.page = Page::Folders;
+                }
+                if side_row(ui, ph::CODE, "Editor", self.page == Page::Editor) {
+                    self.page = Page::Editor;
+                }
+                let pending = self.pending_count();
+                let approvals_label = if pending > 0 {
+                    format!("Aprobaciones ({pending})")
+                } else {
+                    "Aprobaciones".to_string()
+                };
+                if side_row(
+                    ui,
+                    ph::CHECK_CIRCLE,
+                    &approvals_label,
+                    self.page == Page::Approvals,
+                ) {
+                    self.page = Page::Approvals;
+                }
+                if side_row(ui, ph::PULSE, "Actividad", self.page == Page::Activity) {
+                    self.page = Page::Activity;
+                }
+                if side_row(ui, ph::HOUSE, "Inicio", self.page == Page::Status) {
+                    self.page = Page::Status;
+                }
+                if side_row(ui, ph::GEAR, "Ajustes", self.page == Page::Settings) {
+                    self.page = Page::Settings;
+                }
+
+                ui.add_space(14.0);
+                ui.label(
+                    egui::RichText::new("Recientes")
+                        .size(12.0)
+                        .color(pal().muted),
+                );
+                ui.add_space(4.0);
+                let query = self.chat_search.trim().to_lowercase();
+                let chats: Vec<(String, String, usize)> = self
+                    .chats
+                    .iter()
+                    .rev()
+                    .filter(|c| query.is_empty() || c.title.to_lowercase().contains(&query))
+                    .map(|c| {
+                        (
+                            c.id.clone(),
+                            truncate_label(&c.title, 30),
+                            c.messages
+                                .iter()
+                                .filter(|m| {
+                                    m.role == ChatRole::User && m.status != OrderStatus::Done
+                                })
+                                .count(),
+                        )
+                    })
+                    .collect();
+                // Reserve room for the bottom status block.
+                let list_height = (ui.available_height() - 92.0).max(60.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("sidebar_chats")
+                    .max_height(list_height)
+                    .show(ui, |ui| {
+                        if chats.is_empty() {
+                            ui.label(
+                                egui::RichText::new("Sin chats todavía")
+                                    .size(12.5)
+                                    .color(pal().muted),
+                            );
+                        }
+                        for (id, title, orders) in chats {
+                            let selected = self.page == Page::Chat
+                                && self.active_chat.as_deref() == Some(id.as_str());
+                            let label = if orders > 0 {
+                                format!("{title}  ·{orders}")
+                            } else {
+                                title
+                            };
+                            ui.horizontal(|ui| {
+                                let width = ui.available_width() - 28.0;
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::vec2(width, 30.0),
+                                    egui::Sense::click(),
+                                );
+                                let painter = ui.painter();
+                                if selected {
+                                    painter.rect_filled(rect, 8.0, pal().selected);
+                                } else if response.hovered() {
+                                    painter.rect_filled(rect, 8.0, pal().hover);
+                                }
+                                painter.text(
+                                    egui::pos2(rect.left() + 10.0, rect.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    &label,
+                                    egui::FontId::proportional(13.0),
+                                    if selected { pal().ink } else { pal().muted },
+                                );
+                                if response.clicked() {
+                                    self.active_chat = Some(id.clone());
+                                    self.page = Page::Chat;
+                                }
+                                if quiet_button(ui, ph::TRASH).clicked() {
+                                    self.confirm_delete_chat = Some(id.clone());
+                                }
+                            });
+                        }
+                        if let Some(id) = self.confirm_delete_chat.clone() {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("¿Eliminar este chat?")
+                                    .size(12.5)
+                                    .color(pal().amber),
+                            );
+                            ui.horizontal(|ui| {
+                                if secondary_button(ui, "Sí, eliminar").clicked() {
+                                    match delete_chat(&self.config_path, &id) {
+                                        Ok(()) => {
+                                            if self.active_chat.as_deref() == Some(id.as_str()) {
+                                                self.active_chat = None;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            self.message =
+                                                Some((format!("No se pudo eliminar: {e:#}"), true));
+                                        }
+                                    }
+                                    self.confirm_delete_chat = None;
+                                    self.last_chats_read = Instant::now() - Duration::from_secs(10);
+                                    self.refresh_chats();
+                                }
+                                if quiet_button(ui, "Cancelar").clicked() {
+                                    self.confirm_delete_chat = None;
+                                }
+                            });
+                        }
+                    });
+
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.add_space(6.0);
-                    ui.label(muted_text(&format!("v{}", env!("CARGO_PKG_VERSION"))));
-                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .size(11.5)
+                            .color(pal().muted),
+                    );
+                    let (pdot, ptext) = match self.config.permission_mode.as_str() {
+                        "full" => (pal().red, "Aprobación total"),
+                        "rules" => (pal().amber, "Reglas de permiso"),
+                        _ => (pal().green, "Preguntar siempre"),
+                    };
+                    ui.horizontal(|ui| {
+                        status_dot(ui, pdot);
+                        ui.label(egui::RichText::new(ptext).size(12.0).color(pal().muted));
+                    });
                     let (dot, text) = match &self.tunnel_state {
-                        TunnelState::Active(_) if self.paused => (AMBER, "Paused"),
-                        TunnelState::Active(_) => (GREEN, "Connected"),
-                        TunnelState::Connecting(_) => (AMBER, "Connecting"),
-                        TunnelState::Failed(_) => (RED, "Connection failed"),
+                        TunnelState::Active(_) if self.paused => (pal().amber, "En pausa"),
+                        TunnelState::Active(_) => (pal().green, "Conectado"),
+                        TunnelState::Connecting(_) => (pal().amber, "Conectando…"),
+                        TunnelState::Failed(_) => (pal().red, "Sin conexión"),
                         TunnelState::Off => match &self.state {
-                            ServerState::Running if self.paused => (AMBER, "Paused"),
-                            ServerState::Running => (GREEN, "Ready"),
-                            ServerState::Waiting => (AMBER, "Waiting"),
-                            ServerState::Stopped => (MUTED, "Stopped"),
-                            ServerState::Failed(_) => (RED, "Error"),
+                            ServerState::Running if self.paused => (pal().amber, "En pausa"),
+                            ServerState::Running => (pal().green, "Listo"),
+                            ServerState::Waiting => (pal().amber, "Esperando"),
+                            ServerState::Stopped => (pal().muted, "Parado"),
+                            ServerState::Failed(_) => (pal().red, "Error"),
                         },
                     };
                     ui.horizontal(|ui| {
                         status_dot(ui, dot);
-                        ui.label(muted_text(text));
-                    });
-                    ui.add_space(6.0);
-                    let (pdot, ptext) = match self.config.permission_mode.as_str() {
-                        "full" => (RED, "Full approval ON"),
-                        "rules" => (AMBER, "Always-allow rules"),
-                        _ => (GREEN, "Ask every time"),
-                    };
-                    ui.horizontal(|ui| {
-                        status_dot(ui, pdot);
-                        ui.label(muted_text(ptext));
+                        ui.label(egui::RichText::new(text).size(12.0).color(pal().muted));
                     });
                 });
             });
@@ -2897,72 +3323,77 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(BG)
-                    .inner_margin(egui::Margin::same(32)),
+                    .fill(pal().bg)
+                    .inner_margin(egui::Margin::same(24)),
             )
             .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.set_max_width(match self.page {
-                        Page::Editor | Page::Chat => 1400.0,
-                        _ => 780.0,
+                // Slim banners, never cards.
+                if let Some(version) = self.update_available.clone() {
+                    ui.horizontal(|ui| {
+                        ui.label(body(&format!(
+                            "Muse Codex {version} está disponible."
+                        )));
+                        if self.update_busy {
+                            ui.spinner();
+                            ui.label(muted_text("Descargando… la app se reiniciará."));
+                        } else if primary_button(ui, "Actualizar ahora").clicked() {
+                            self.update_busy = true;
+                            std::thread::spawn(|| {
+                                let _ = crate::update::download_and_restart();
+                            });
+                        }
+                        if quiet_button(ui, "Más tarde").clicked() {
+                            self.update_available = None;
+                        }
                     });
-                    // Update banner: visible, never silent.
-                    if let Some(version) = self.update_available.clone() {
-                        card(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(body(&format!(
-                                    "Muse Codex {version} is available."
-                                )));
-                                if self.update_busy {
-                                    ui.spinner();
-                                    ui.label(muted_text("Downloading… the app will restart."));
-                                } else if primary_button(ui, "Update now").clicked() {
-                                    self.update_busy = true;
-                                    std::thread::spawn(|| {
-                                        let _ = crate::update::download_and_restart();
-                                    });
-                                }
-                                if quiet_button(ui, "Later").clicked() {
-                                    self.update_available = None;
-                                }
-                            });
+                    ui.add_space(10.0);
+                }
+                if self.config.permission_mode == "full" {
+                    ui.horizontal(|ui| {
+                        status_dot(ui, pal().red);
+                        ui.label(
+                            egui::RichText::new(
+                                "Aprobación total activada: tu Muse cambia archivos automáticamente, sin preguntar.",
+                            )
+                            .size(13.0)
+                            .color(pal().red),
+                        );
+                        if quiet_button(ui, "Desactivar").clicked() {
+                            self.config.permission_mode = "ask".into();
+                            let _ = self.save();
+                            self.restart_server();
+                        }
+                        let pause_label = if self.paused {
+                            "Reanudar"
+                        } else {
+                            "Pausar"
+                        };
+                        if quiet_button(ui, pause_label).clicked() {
+                            self.toggle_pause();
+                        }
+                    });
+                    ui.add_space(10.0);
+                }
+                if self.page == Page::Chat {
+                    // Chat manages its own scrolling/composer layout.
+                    self.chat_page(ui);
+                } else {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        ui.set_max_width(match self.page {
+                            Page::Editor => 1400.0,
+                            _ => 760.0,
                         });
-                    }
-                    // Full-approval warning, always visible while active.
-                    if self.config.permission_mode == "full" {
-                        card(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                status_dot(ui, RED);
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Full approval is ON: your Muse changes files automatically, without asking.",
-                                    )
-                                    .size(14.5)
-                                    .strong()
-                                    .color(RED),
-                                );
-                                if secondary_button(ui, "Turn off").clicked() {
-                                    self.config.permission_mode = "ask".into();
-                                    let _ = self.save();
-                                    self.restart_server();
-                                }
-                                let pause_label = if self.paused { "Resume access" } else { "Pause access" };
-                                if secondary_button(ui, pause_label).clicked() {
-                                    self.toggle_pause();
-                                }
-                            });
-                        });
-                    }
-                    match self.page {
-                        Page::Status => self.status_page(ui),
-                        Page::Chat => self.chat_page(ui),
-                        Page::Folders => self.projects_page(ui),
-                        Page::Editor => self.editor_page(ui),
-                        Page::Approvals => self.approvals_page(ui),
-                        Page::Activity => self.activity_page(ui),
-                        Page::Settings => self.settings_page(ui),
-                    }
-                });
+                        match self.page {
+                            Page::Status => self.status_page(ui),
+                            Page::Chat => unreachable!(),
+                            Page::Folders => self.projects_page(ui),
+                            Page::Editor => self.editor_page(ui),
+                            Page::Approvals => self.approvals_page(ui),
+                            Page::Activity => self.activity_page(ui),
+                            Page::Settings => self.settings_page(ui),
+                        }
+                    });
+                }
             });
     }
 
@@ -3036,35 +3467,6 @@ fn syntax_for(path: &Path) -> egui_code_editor::Syntax {
     }
 }
 
-fn nav_item(ui: &mut egui::Ui, glyph: &str, label: &str, selected: bool) -> bool {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
-    let painter = ui.painter();
-    if selected {
-        painter.rect_filled(rect, 10.0, SELECTED);
-    } else if response.hovered() {
-        painter.rect_filled(rect, 10.0, egui::Color32::from_rgb(0xE7, 0xE3, 0xD7));
-    }
-    let color = if selected { INK } else { MUTED };
-    painter.text(
-        egui::pos2(rect.left() + 22.0, rect.center().y),
-        egui::Align2::CENTER_CENTER,
-        glyph,
-        egui::FontId::proportional(19.0),
-        color,
-    );
-    painter.text(
-        egui::pos2(rect.left() + 44.0, rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(15.0),
-        color,
-    );
-    response.clicked()
-}
-
-/// Segoe UI for body text and Georgia for display titles, loaded from the
-/// fonts Windows already ships; egui's bundled fonts remain as fallback.
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     let fonts_dir = std::env::var("SystemRoot")
@@ -3103,7 +3505,49 @@ fn install_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-pub fn run(config: Config, config_path: PathBuf, first_run: bool) -> Result<()> {
+/// Apply the active palette to egui's own visuals (inputs, scroll
+/// bars, checkboxes), dark or light.
+fn apply_theme(ctx: &egui::Context, dark: bool) {
+    set_palette(dark);
+    let mut style = (*ctx.global_style()).clone();
+    style.visuals = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    style.visuals.panel_fill = pal().bg;
+    style.visuals.window_fill = pal().bg;
+    style.visuals.extreme_bg_color = pal().card;
+    style.visuals.faint_bg_color = pal().sidebar;
+    style.visuals.override_text_color = Some(pal().ink);
+    style.visuals.hyperlink_color = pal().accent;
+    style.visuals.selection.bg_fill = pal().accent_soft;
+    style.visuals.selection.stroke = egui::Stroke::new(1.0, pal().accent);
+    for widget in [
+        &mut style.visuals.widgets.noninteractive,
+        &mut style.visuals.widgets.inactive,
+        &mut style.visuals.widgets.hovered,
+        &mut style.visuals.widgets.active,
+        &mut style.visuals.widgets.open,
+    ] {
+        widget.corner_radius = 8.0.into();
+        widget.fg_stroke = egui::Stroke::new(1.0, pal().ink);
+        widget.bg_stroke = egui::Stroke::new(1.0, pal().border);
+    }
+    style.visuals.widgets.inactive.bg_fill = pal().card;
+    style.visuals.widgets.inactive.weak_bg_fill = pal().card;
+    style.visuals.widgets.hovered.bg_fill = pal().hover;
+    style.visuals.widgets.hovered.weak_bg_fill = pal().hover;
+    style.visuals.widgets.active.bg_fill = pal().accent_soft;
+    style.visuals.widgets.active.weak_bg_fill = pal().accent_soft;
+    style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    ctx.set_global_style(style);
+}
+
+pub fn run(config: Config, config_path: PathBuf, first_run: bool, minimized: bool) -> Result<()> {
+    let dark = config.theme != "light";
+    set_palette(dark);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Muse Codex")
@@ -3116,36 +3560,13 @@ pub fn run(config: Config, config_path: PathBuf, first_run: bool) -> Result<()> 
         options,
         Box::new(move |cc| {
             install_fonts(&cc.egui_ctx);
-            let mut style = (*cc.egui_ctx.global_style()).clone();
-            style.visuals = egui::Visuals::light();
-            style.visuals.panel_fill = BG;
-            style.visuals.window_fill = BG;
-            style.visuals.extreme_bg_color = CARD;
-            style.visuals.faint_bg_color = SIDEBAR;
-            style.visuals.override_text_color = Some(INK);
-            style.visuals.hyperlink_color = ACCENT;
-            style.visuals.selection.bg_fill = ACCENT_SOFT;
-            style.visuals.selection.stroke = egui::Stroke::new(1.0, ACCENT);
-            for widget in [
-                &mut style.visuals.widgets.noninteractive,
-                &mut style.visuals.widgets.inactive,
-                &mut style.visuals.widgets.hovered,
-                &mut style.visuals.widgets.active,
-                &mut style.visuals.widgets.open,
-            ] {
-                widget.corner_radius = 10.0.into();
-                widget.fg_stroke = egui::Stroke::new(1.0, INK);
-            }
-            style.visuals.widgets.inactive.bg_fill = CARD;
-            style.visuals.widgets.inactive.weak_bg_fill = CARD;
-            style.visuals.widgets.hovered.bg_fill = BG;
-            style.visuals.widgets.hovered.weak_bg_fill = BG;
-            style.visuals.widgets.active.bg_fill = ACCENT_SOFT;
-            style.visuals.widgets.active.weak_bg_fill = ACCENT_SOFT;
-            style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-            style.spacing.button_padding = egui::vec2(16.0, 8.0);
-            cc.egui_ctx.set_global_style(style);
-            Ok(Box::new(App::new(config, config_path, first_run)))
+            apply_theme(&cc.egui_ctx, dark);
+            Ok(Box::new(App::new(
+                config,
+                config_path,
+                first_run,
+                minimized,
+            )))
         }),
     )
     .map_err(|e| anyhow::anyhow!("GUI error: {e}"))
