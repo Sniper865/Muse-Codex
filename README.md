@@ -4,7 +4,7 @@ A small, fast, native bridge that lets **your own personal Muse** read folders
 on **your own PC** through your private [Tailscale](https://tailscale.com)
 network — without exposing anything to the internet.
 
-Written in Rust as a single binary with a clean terminal UI. v0.1.0 is
+Written in Rust as a single binary with a clean terminal UI. v0.1.x is
 **read-only by design**: no writing, no deleting, no executing.
 
 ## Why
@@ -25,14 +25,30 @@ traversal and symlinks escaping the allow-list are rejected. You can pause
 access instantly from the TUI (`p` key). Every operation is appended to a
 JSONL audit log that never contains tokens or file contents.
 
-## Quick start
+## Quick start (no terminal needed)
+
+1. Download the zip for your platform from
+   [Releases](https://github.com/Sniper865/Muse-Bridge/releases) and extract it.
+2. **Open `musebridge.exe`** (Windows) or `./musebridge` (Linux).
+   On first run it creates `musebridge.toml` next to the app, with a fresh
+   random token, and opens the interface.
+3. In the interface, press **`a`** and paste a folder path your Muse may
+   read, then Enter. The server starts automatically.
+4. Press **`c`** to copy the token shown on screen and give it to your Muse.
+5. For Tailscale, press **`b`** and set the listen address to this PC's
+   `100.x` tailnet address (keep `127.0.0.1:8765` for local testing).
+
+Keys: `a` add folder · `d` remove folder · `↑/↓` select · `b` listen
+address · `c` copy token · `t` new token · `s` start/stop server ·
+`p` pause/resume access · `q` quit.
+
+### Advanced (optional)
 
 ```sh
 cargo build --release
-./target/release/musebridge init        # creates musebridge.toml + random token
-# Edit musebridge.toml: set allowed_roots, and bind to your 100.x Tailscale IP
-./target/release/musebridge serve       # start the bridge
-./target/release/musebridge tui         # in another terminal: status + pause
+./target/release/musebridge init     # create config + token only
+./target/release/musebridge serve    # server only, no interface
+./target/release/musebridge tui      # interface (same as no arguments)
 ./target/release/musebridge status
 ```
 
@@ -70,9 +86,14 @@ threat model, [SECURITY.md](SECURITY.md) for reporting issues, and
 
 MuseBridge es un puente pequeño y seguro, escrito en Rust, para que tu Muse
 personal pueda leer carpetas de tu propio PC a través de tu red privada de
-Tailscale, sin exponer nada a internet. La v0.1.0 es de solo lectura: lista
+Tailscale, sin exponer nada a internet. La v0.1.x es de solo lectura: lista
 blanca de carpetas, token obligatorio, pausa instantánea desde la interfaz de
 terminal y registro de auditoría de cada operación.
+
+Uso: descarga el ZIP de tu plataforma, descomprímelo y abre
+`musebridge.exe`. La primera vez crea la configuración junto a la app con un
+token nuevo y abre la interfaz: pulsa `a` para añadir una carpeta, `c` para
+copiar el token y dáselo a tu Muse. Sin terminal ni comandos.
 
 ## License
 
