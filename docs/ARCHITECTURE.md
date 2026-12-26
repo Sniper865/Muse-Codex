@@ -16,7 +16,7 @@ leave the PC except the exact contents your Muse asked to read.
 Your Muse (Meta cloud)  <- the brain: decides
     |  HTTPS, Bearer token
     v
-Tunnel (localhost.run over SSH) or your private Tailscale network
+Your private Tailscale network (tailscale serve, HTTPS MagicDNS name)
     |
     v
 Muse Codex on your PC (single Rust binary)  <- the hands: execute locally
@@ -25,11 +25,29 @@ Muse Codex on your PC (single Rust binary)  <- the hands: execute locally
 Folders you authorized in allowed_roots
 ```
 
-The bridge itself only listens on 127.0.0.1 (or your Tailscale 100.x
-address). The optional built-in tunnel publishes a temporary public
-address protected by the token and a per-IP failed-attempt rate limit;
-Tailscale keeps everything private. Either way, the only folders
-reachable are the ones you listed.
+The bridge itself only listens on 127.0.0.1. Connecting runs
+`tailscale serve --bg --https=<port> http://127.0.0.1:<local>`, which
+publishes it inside the tailnet only as
+`https://<machine>.<tailnet>.ts.net` with a publicly trusted certificate
+for that MagicDNS name — the only shape a Muse can use with a token
+saved in its secure card (a 100.x IP or plain http cannot carry that
+credential). Never `tailscale funnel`: that would publish the PC to the
+internet.
+
+Serve ownership rules: before enabling, Muse Codex reads
+`tailscale serve status --json`. Port 443 is used only when free or
+already proxying to this bridge; if another program serves 443, it falls
+back to 8443/10000/8444/8445 rather than taking over. Disconnect runs
+`tailscale serve --https=<port> off` for exactly its own port after
+re-checking the handler still proxies to this bridge. It never runs
+`tailscale serve reset`. Every Tailscale CLI call has a timeout, so the
+GUI always lands in a clear state (not installed / needs login / stopped
+/ MagicDNS off / connected) instead of Connecting forever.
+
+The localhost.run public tunnel remains as a clearly marked secondary
+option for people without Tailscale: temporary public address, token and
+per-IP failed-attempt rate limit, dies on disconnect. Either way, the
+only folders reachable are the ones you listed.
 
 ## Components
 
@@ -64,7 +82,7 @@ records the token or file contents. Rejected attempts are logged too.
 
 | Threat | Mitigation |
 |---|---|
-| Internet attacker | Bridge binds 127.0.0.1/Tailscale only; optional tunnel address is token-protected with per-IP brute-force lockout |
+| Internet attacker | Bridge binds 127.0.0.1 only; Tailscale serve is tailnet-only (never Funnel); optional public tunnel is token-protected with per-IP brute-force lockout |
 | Other tailnet device | Bearer token required on every data endpoint |
 | Path traversal / symlink escape | Canonicalization + allow-list prefix check |
 | Token leak via logs | Token never logged; config 0600 on Unix |
@@ -79,7 +97,7 @@ who can already read the config file.
 The vision: your personal Muse, exactly as it is, with hands on your PC.
 Each phase keeps the human as the approver in the window.
 
-### v0.3 — writing with approval
+### v0.4 — writing with approval
 
 Writes will not be a simple endpoint flip. Planned design:
 
@@ -91,7 +109,7 @@ Writes will not be a simple endpoint flip. Planned design:
   a timestamp, so every change is undoable.
 - Deletes move files to a Muse Codex trash folder, never unlink directly.
 
-### v0.4 — commands with approval
+### v0.5 — commands with approval
 
 - `POST /v1/exec` creates a *pending command* with working directory,
   arguments and a plain-language explanation from Muse.
