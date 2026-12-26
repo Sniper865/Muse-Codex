@@ -7,7 +7,9 @@ use musecodex::{
     audit_path, is_unspecified_bind, load_shared_state, save_shared_state, state_path_for,
     validate_bind, Config, SharedState,
 };
+use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -26,6 +28,25 @@ enum Page {
     Folders,
     Activity,
     Settings,
+}
+
+enum TunnelState {
+    Off,
+    Downloading,
+    Connecting,
+    Active(String),
+    Failed(String),
+}
+
+enum TunnelEvent {
+    Ready(PathBuf),
+    Url(String),
+    Failed(String),
+}
+
+struct TunnelHandle {
+    child: Option<Child>,
+    events: mpsc::Receiver<TunnelEvent>,
 }
 
 enum ServerState {
@@ -54,6 +75,10 @@ pub struct App {
     confirm_remove: Option<usize>,
     confirm_token: bool,
     show_token: bool,
+    copied_until: Option<Instant>,
+    tunnel: Option<TunnelHandle>,
+    tunnel_state: TunnelState,
+    url_copied_until: Option<Instant>,
     activity: Vec<String>,
     last_activity_read: Instant,
     tailscale_ip: Option<String>,
@@ -81,6 +106,10 @@ impl App {
             confirm_remove: None,
             confirm_token: false,
             show_token: first_run,
+            copied_until: None,
+            tunnel: None,
+            tunnel_state: TunnelState::Off,
+            url_copied_until: None,
             activity: Vec::new(),
             last_activity_read: Instant::now() - Duration::from_secs(10),
             tailscale_ip: detect_tailscale_ip(),
@@ -183,6 +212,211 @@ impl App {
                 }
             }
             Err(e) => self.message = Some((format!("{e:#}"), true)),
+        }
+    }
+
+    fn copy_to_clipboard(&mut self, text: &str, what: &str) -> bool {
+        let result = arboard::Clipboard::new()
+            .and_then(|mut clipboard| {
+                clipboard.set_text(text.to_string())?;
+                clipboard.get_text()
+            })
+            .map_err(|e| e.to_string());
+        match result {
+            Ok(read_back) if read_back == text => {
+                self.message = Some((format!("{what} copied to the clipboard."), false));
+                true
+            }
+            Ok(_) => {
+                self.message = Some((
+                    format!(
+                        "Copy failed: the clipboard did not keep the {what}. Copy it manually."
+                    ),
+                    true,
+                ));
+                false
+            }
+            Err(e) => {
+                self.message = Some((format!("Could not copy the {what}: {e}"), true));
+                false
+            }
+        }
+    }
+
+    fn copy_token(&mut self) {
+        // Write to the OS clipboard directly with arboard and read it back
+        // to verify. egui's ctx.copy_text alone silently did nothing in
+        // v0.2.0 because eframe was built without its `clipboard` feature.
+        let token = self.config.token.clone();
+        if self.copy_to_clipboard(&token, "token") {
+            self.copied_until = Some(Instant::now() + Duration::from_secs(3));
+        } else {
+            self.copied_until = None;
+        }
+    }
+
+    fn start_tunnel(&mut self) {
+        if self.tunnel.is_some() {
+            return;
+        }
+        if !self.has_folders() {
+            self.message = Some((
+                "Add a folder first; the tunnel needs the bridge running.".into(),
+                true,
+            ));
+            return;
+        }
+        // The tunnel only ever points at localhost. If the bridge was
+        // bound to a Tailscale address, move it back to 127.0.0.1.
+        let port = self
+            .config
+            .bind
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(8765);
+        let local_bind = format!("127.0.0.1:{port}");
+        if self.config.bind != local_bind {
+            self.config.bind = local_bind.clone();
+            self.bind_input = local_bind;
+            if !self.save() {
+                return;
+            }
+        }
+        self.start_server();
+
+        let dir = self
+            .config_path
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let (tx, rx) = mpsc::channel();
+        self.tunnel = Some(TunnelHandle {
+            child: None,
+            events: rx,
+        });
+        self.tunnel_state = TunnelState::Downloading;
+        std::thread::spawn(move || {
+            let exe = match crate::tunnel::ensure_cloudflared(&dir) {
+                Ok(exe) => exe,
+                Err(e) => {
+                    let _ = tx.send(TunnelEvent::Failed(format!("{e:#}")));
+                    return;
+                }
+            };
+            // The child process is spawned by the UI thread (it owns the
+            // handle so it can kill it); this thread only fetched the
+            // verified binary.
+            let _ = tx.send(TunnelEvent::Ready(exe));
+        });
+    }
+
+    fn spawn_cloudflared(&mut self, exe: PathBuf) {
+        let port = self
+            .config
+            .bind
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(8765);
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "tunnel",
+            "--url",
+            &format!("http://127.0.0.1:{port}"),
+            "--no-autoupdate",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        match cmd.spawn() {
+            Ok(mut child) => {
+                self.tunnel_state = TunnelState::Connecting;
+                if let Some(handle) = &mut self.tunnel {
+                    // Forward cloudflared's log lines to the UI via a
+                    // second channel merged into the same receiver by
+                    // reusing a forwarding thread per stream.
+                    let (tx, rx) = mpsc::channel::<TunnelEvent>();
+                    if let Some(stderr) = child.stderr.take() {
+                        let tx = tx.clone();
+                        std::thread::spawn(move || {
+                            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                                if let Some(url) = crate::tunnel::parse_tunnel_url(&line) {
+                                    let _ = tx.send(TunnelEvent::Url(url));
+                                }
+                            }
+                        });
+                    }
+                    if let Some(stdout) = child.stdout.take() {
+                        std::thread::spawn(move || {
+                            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                                if let Some(url) = crate::tunnel::parse_tunnel_url(&line) {
+                                    let _ = tx.send(TunnelEvent::Url(url));
+                                }
+                            }
+                        });
+                    }
+                    handle.events = rx;
+                    handle.child = Some(child);
+                }
+            }
+            Err(e) => {
+                self.tunnel = None;
+                self.tunnel_state =
+                    TunnelState::Failed(format!("Could not start cloudflared: {e}"));
+            }
+        }
+    }
+
+    fn stop_tunnel(&mut self) {
+        if let Some(mut handle) = self.tunnel.take() {
+            if let Some(mut child) = handle.child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        self.tunnel_state = TunnelState::Off;
+    }
+
+    fn poll_tunnel(&mut self) {
+        let mut events = Vec::new();
+        if let Some(handle) = &self.tunnel {
+            while let Ok(ev) = handle.events.try_recv() {
+                events.push(ev);
+            }
+        }
+        for ev in events {
+            match ev {
+                TunnelEvent::Ready(exe) => self.spawn_cloudflared(exe),
+                TunnelEvent::Url(url) => {
+                    self.tunnel_state = TunnelState::Active(url);
+                }
+                TunnelEvent::Failed(e) => {
+                    self.tunnel = None;
+                    self.tunnel_state = TunnelState::Failed(e);
+                }
+            }
+        }
+        // If cloudflared died on its own, say so instead of showing a
+        // dead URL as active.
+        let mut died = false;
+        if let Some(handle) = &mut self.tunnel {
+            if let Some(child) = &mut handle.child {
+                if let Ok(Some(_status)) = child.try_wait() {
+                    died = true;
+                }
+            }
+        }
+        if died {
+            self.tunnel = None;
+            self.tunnel_state = TunnelState::Failed(
+                "The tunnel process stopped. Turn it on again to get a new address.".into(),
+            );
         }
     }
 
@@ -372,9 +606,17 @@ impl App {
             );
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button("Copy token").clicked() {
-                    ui.ctx().copy_text(self.config.token.clone());
-                    self.message = Some(("Token copied.".into(), false));
+                let just_copied = self
+                    .copied_until
+                    .map(|until| Instant::now() < until)
+                    .unwrap_or(false);
+                let copy_label = if just_copied {
+                    "Copied ✓"
+                } else {
+                    "Copy token"
+                };
+                if ui.button(copy_label).clicked() {
+                    self.copy_token();
                 }
                 let label = if self.show_token { "Hide" } else { "Show" };
                 if ui.button(label).clicked() {
@@ -405,6 +647,94 @@ impl App {
                         self.confirm_token = false;
                     }
                 });
+            }
+        });
+
+        card(ui, |ui| {
+            ui.label(
+                egui::RichText::new("Connect your Muse")
+                    .size(17.0)
+                    .strong()
+                    .color(egui::Color32::WHITE),
+            );
+            ui.add_space(6.0);
+            muted(
+                ui,
+                "No Tailscale needed: turn on the built-in tunnel and your Muse reaches this PC through a temporary public https address. The address is on the internet, protected by your token; failed token attempts are rate-limited and logged. The address changes every time you turn the tunnel on, and stops working when you turn it off or close the app. Tailscale remains the more private option.",
+            );
+            ui.add_space(12.0);
+            match &self.tunnel_state {
+                TunnelState::Off => {
+                    if ui.button("Turn on tunnel").clicked() {
+                        self.start_tunnel();
+                    }
+                }
+                TunnelState::Downloading => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        muted(ui, &format!("Downloading the official Cloudflare tunnel client v{} (first time only, checksum-verified)…", crate::tunnel::CLOUDFLARED_VERSION));
+                    });
+                    if ui.button("Cancel").clicked() {
+                        self.stop_tunnel();
+                    }
+                }
+                TunnelState::Connecting => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        muted(ui, "Connecting…");
+                    });
+                    if ui.button("Turn off tunnel").clicked() {
+                        self.stop_tunnel();
+                    }
+                }
+                TunnelState::Active(url) => {
+                    let url = url.clone();
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("●").size(18.0).color(GREEN));
+                        ui.label(
+                            egui::RichText::new("Tunnel active")
+                                .size(17.0)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                    });
+                    ui.add_space(8.0);
+                    muted(ui, "Give this address and your token to your Muse:");
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(&url)
+                            .monospace()
+                            .size(14.0)
+                            .color(ACCENT),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let just_copied = self
+                            .url_copied_until
+                            .map(|until| Instant::now() < until)
+                            .unwrap_or(false);
+                        let label = if just_copied {
+                            "Copied ✓"
+                        } else {
+                            "Copy address"
+                        };
+                        if ui.button(label).clicked() && self.copy_to_clipboard(&url, "address") {
+                            self.url_copied_until = Some(Instant::now() + Duration::from_secs(3));
+                        }
+                        if ui.button("Turn off tunnel").clicked() {
+                            self.stop_tunnel();
+                        }
+                    });
+                }
+                TunnelState::Failed(e) => {
+                    let e = e.clone();
+                    ui.label(egui::RichText::new(format!("Tunnel failed: {e}")).color(RED));
+                    ui.add_space(8.0);
+                    if ui.button("Try again").clicked() {
+                        self.tunnel_state = TunnelState::Off;
+                        self.start_tunnel();
+                    }
+                }
             }
         });
     }
@@ -596,6 +926,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_server();
+        self.poll_tunnel();
         self.refresh_activity();
         ui.ctx().request_repaint_after(Duration::from_millis(500));
 
@@ -688,6 +1019,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.stop_tunnel();
         self.stop_server();
     }
 }

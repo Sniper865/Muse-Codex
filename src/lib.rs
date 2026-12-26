@@ -5,7 +5,7 @@
 
 use anyhow::{Context, Result};
 use axum::{
-    extract::{Query, State},
+    extract::{ConnectInfo, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::get,
@@ -13,11 +13,13 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs::OpenOptions,
     io::Write,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 pub const DEFAULT_BIND: &str = "127.0.0.1:8765";
@@ -259,11 +261,69 @@ pub fn save_shared_state(path: &Path, state: &SharedState) -> Result<()> {
     Ok(())
 }
 
+/// Failed-token rate limit: after this many failures from one IP inside
+/// the window, that IP is blocked for the block duration. The tunnel puts
+/// the bridge on the public internet (behind the token), so this is what
+/// stops online brute force.
+pub const AUTH_MAX_FAILURES: usize = 10;
+pub const AUTH_WINDOW: Duration = Duration::from_secs(300);
+pub const AUTH_BLOCK: Duration = Duration::from_secs(900);
+
+#[derive(Default)]
+pub struct AuthLimiter {
+    failures: HashMap<IpAddr, Vec<Instant>>,
+    blocked_until: HashMap<IpAddr, Instant>,
+}
+
+impl AuthLimiter {
+    pub fn is_blocked(&mut self, ip: IpAddr, now: Instant) -> bool {
+        match self.blocked_until.get(&ip) {
+            Some(until) if *until > now => true,
+            Some(_) => {
+                self.blocked_until.remove(&ip);
+                self.failures.remove(&ip);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Record a failed attempt; returns true when this failure trips the
+    /// block.
+    pub fn record_failure(&mut self, ip: IpAddr, now: Instant) -> bool {
+        let list = self.failures.entry(ip).or_default();
+        list.retain(|t| now.duration_since(*t) < AUTH_WINDOW);
+        list.push(now);
+        if list.len() >= AUTH_MAX_FAILURES {
+            self.blocked_until.insert(ip, now + AUTH_BLOCK);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn record_success(&mut self, ip: IpAddr) {
+        self.failures.remove(&ip);
+    }
+}
+
+/// Client IP for rate limiting. Behind the Cloudflare tunnel every socket
+/// peer is 127.0.0.1, so prefer Cloudflare's CF-Connecting-IP header when
+/// present; otherwise use the socket peer.
+pub fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
+    headers
+        .get("cf-connecting-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<IpAddr>().ok())
+        .unwrap_or_else(|| peer.ip())
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
     pub state_path: PathBuf,
     pub audit_log: PathBuf,
+    pub auth_limiter: Arc<Mutex<AuthLimiter>>,
 }
 
 impl AppState {
@@ -273,6 +333,7 @@ impl AppState {
             config: Arc::new(config),
             state_path: state_path_for(config_path),
             audit_log,
+            auth_limiter: Arc::new(Mutex::new(AuthLimiter::default())),
         }
     }
     pub fn is_paused(&self) -> bool {
@@ -356,9 +417,56 @@ async fn health() -> impl IntoResponse {
     Json(serde_json::json!({ "ok": true }))
 }
 
-async fn status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
-    if !authorized(&headers, &state.config.token) {
-        return err(StatusCode::UNAUTHORIZED, "missing or invalid token").into_response();
+/// Token check with per-IP failure rate limiting. Audits rejections
+/// (never the attempted token).
+fn check_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    peer: SocketAddr,
+    op: &str,
+    path: &str,
+) -> Option<axum::response::Response> {
+    let ip = client_ip(headers, peer);
+    let now = Instant::now();
+    {
+        let mut limiter = state.auth_limiter.lock().unwrap();
+        if limiter.is_blocked(ip, now) {
+            drop(limiter);
+            state.audit(op, path, "auth_blocked");
+            return Some(
+                err(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "too many failed token attempts; try again later",
+                )
+                .into_response(),
+            );
+        }
+    }
+    if authorized(headers, &state.config.token) {
+        state.auth_limiter.lock().unwrap().record_success(ip);
+        None
+    } else {
+        let tripped = state.auth_limiter.lock().unwrap().record_failure(ip, now);
+        state.audit(
+            op,
+            path,
+            if tripped {
+                "auth_blocked"
+            } else {
+                "unauthorized"
+            },
+        );
+        Some(err(StatusCode::UNAUTHORIZED, "missing or invalid token").into_response())
+    }
+}
+
+async fn status(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Some(r) = check_auth(&state, &headers, peer, "status", "") {
+        return r;
     }
     Json(serde_json::json!({
         "name": "musecodex",
@@ -374,12 +482,12 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoR
 fn guard(
     state: &AppState,
     headers: &HeaderMap,
+    peer: SocketAddr,
     op: &str,
     path: &str,
 ) -> Option<axum::response::Response> {
-    if !authorized(headers, &state.config.token) {
-        state.audit(op, path, "unauthorized");
-        return Some(err(StatusCode::UNAUTHORIZED, "missing or invalid token").into_response());
+    if let Some(r) = check_auth(state, headers, peer, op, path) {
+        return Some(r);
     }
     if state.is_paused() {
         state.audit(op, path, "paused");
@@ -415,10 +523,11 @@ fn resolve_or_error(
 
 async fn list(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<PathQuery>,
 ) -> impl IntoResponse {
-    if let Some(r) = guard(&state, &headers, "list", &q.path) {
+    if let Some(r) = guard(&state, &headers, peer, "list", &q.path) {
         return r;
     }
     let dir = match resolve_or_error(&state, "list", &q.path) {
@@ -454,10 +563,11 @@ async fn list(
 
 async fn read_file(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Query(q): Query<PathQuery>,
 ) -> impl IntoResponse {
-    if let Some(r) = guard(&state, &headers, "read", &q.path) {
+    if let Some(r) = guard(&state, &headers, peer, "read", &q.path) {
         return r;
     }
     let file = match resolve_or_error(&state, "read", &q.path) {
@@ -530,9 +640,12 @@ where
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .with_context(|| format!("cannot bind {bind}"))?;
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown)
-        .await?;
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown)
+    .await?;
     Ok(())
 }
 
@@ -619,6 +732,49 @@ mod tests {
             loaded.allowed_roots[0],
             std::fs::canonicalize(&folder).unwrap()
         );
+    }
+
+    #[test]
+    fn auth_limiter_blocks_after_max_failures_and_recovers() {
+        let ip: IpAddr = "203.0.113.7".parse().unwrap();
+        let other: IpAddr = "203.0.113.8".parse().unwrap();
+        let mut limiter = AuthLimiter::default();
+        let t0 = Instant::now();
+        for i in 0..AUTH_MAX_FAILURES - 1 {
+            assert!(!limiter.record_failure(ip, t0 + Duration::from_secs(i as u64)));
+            assert!(!limiter.is_blocked(ip, t0));
+        }
+        assert!(limiter.record_failure(ip, t0 + Duration::from_secs(60)));
+        assert!(limiter.is_blocked(ip, t0 + Duration::from_secs(61)));
+        // Other IPs are unaffected.
+        assert!(!limiter.is_blocked(other, t0));
+        // Block expires after AUTH_BLOCK.
+        let after = t0 + Duration::from_secs(60) + AUTH_BLOCK + Duration::from_secs(1);
+        assert!(!limiter.is_blocked(ip, after));
+        // Old failures outside the window do not accumulate.
+        let mut limiter = AuthLimiter::default();
+        for i in 0..AUTH_MAX_FAILURES {
+            let at = t0 + AUTH_WINDOW * (i as u32 + 1);
+            assert!(!limiter.record_failure(ip, at));
+        }
+        // Success clears the failure count.
+        let mut limiter = AuthLimiter::default();
+        for _ in 0..AUTH_MAX_FAILURES - 1 {
+            limiter.record_failure(ip, t0);
+        }
+        limiter.record_success(ip);
+        assert!(!limiter.record_failure(ip, t0));
+    }
+
+    #[test]
+    fn client_ip_prefers_cloudflare_header() {
+        let peer: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let mut headers = HeaderMap::new();
+        assert_eq!(client_ip(&headers, peer).to_string(), "127.0.0.1");
+        headers.insert("cf-connecting-ip", "198.51.100.9".parse().unwrap());
+        assert_eq!(client_ip(&headers, peer).to_string(), "198.51.100.9");
+        headers.insert("cf-connecting-ip", "garbage".parse().unwrap());
+        assert_eq!(client_ip(&headers, peer).to_string(), "127.0.0.1");
     }
 
     #[test]
