@@ -1,4 +1,4 @@
-//! MuseBridge core: configuration, path safety, audit log and HTTP API.
+//! Muse Codex core: configuration, path safety, audit log and HTTP API.
 //!
 //! v0.1.x is intentionally read-only. There is no write, delete or execute
 //! endpoint. See `docs/ARCHITECTURE.md` for the v0.2 design.
@@ -31,7 +31,7 @@ pub struct Config {
     pub bind: String,
     /// Bearer token required on every endpoint except GET /health.
     pub token: String,
-    /// The only folders MuseBridge may read. Absolute paths.
+    /// The only folders Muse Codex may read. Absolute paths.
     #[serde(default)]
     pub allowed_roots: Vec<PathBuf>,
     #[serde(default = "default_max_read")]
@@ -50,7 +50,7 @@ fn default_max_read() -> u64 {
     DEFAULT_MAX_READ_BYTES
 }
 fn default_audit() -> PathBuf {
-    PathBuf::from("musebridge-audit.jsonl")
+    PathBuf::from("musecodex-audit.jsonl")
 }
 
 impl Config {
@@ -157,13 +157,24 @@ impl Config {
 pub fn default_config_path() -> PathBuf {
     std::env::current_exe()
         .ok()
-        .and_then(|exe| exe.parent().map(|d| d.join("musebridge.toml")))
-        .unwrap_or_else(|| PathBuf::from("musebridge.toml"))
+        .and_then(|exe| exe.parent().map(|d| d.join("musecodex.toml")))
+        .unwrap_or_else(|| PathBuf::from("musecodex.toml"))
 }
 
 /// Load the config, creating it with a fresh token and sensible defaults
 /// when it does not exist yet. Returns (config, created).
 pub fn ensure_config(path: &Path) -> Result<(Config, bool)> {
+    // Smooth migration from MuseBridge (<= v0.1.1): if the old
+    // musebridge.toml sits next to the executable and the new config does
+    // not exist yet, adopt it so token and folders are preserved.
+    if !path.exists() {
+        if let Some(dir) = path.parent() {
+            let legacy = dir.join("musebridge.toml");
+            if legacy.exists() && std::fs::rename(&legacy, path).is_err() {
+                let _ = std::fs::copy(&legacy, path);
+            }
+        }
+    }
     if path.exists() {
         Ok((Config::load(path)?, false))
     } else {
@@ -350,7 +361,7 @@ async fn status(State(state): State<AppState>, headers: HeaderMap) -> impl IntoR
         return err(StatusCode::UNAUTHORIZED, "missing or invalid token").into_response();
     }
     Json(serde_json::json!({
-        "name": "musebridge",
+        "name": "musecodex",
         "version": env!("CARGO_PKG_VERSION"),
         "read_only": true,
         "paused": state.is_paused(),
@@ -547,7 +558,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "musebridge-lib-test-{}-{}-{}",
+            "musecodex-lib-test-{}-{}-{}",
             tag,
             std::process::id(),
             std::time::SystemTime::now()
@@ -562,7 +573,7 @@ mod tests {
     #[test]
     fn ensure_config_creates_then_loads() {
         let dir = temp_dir("ensure");
-        let path = dir.join("musebridge.toml");
+        let path = dir.join("musecodex.toml");
         let (cfg, created) = ensure_config(&path).unwrap();
         assert!(created);
         assert!(path.exists());
@@ -574,11 +585,26 @@ mod tests {
     }
 
     #[test]
+    fn ensure_config_migrates_legacy_musebridge_toml() {
+        let dir = temp_dir("migrate");
+        let legacy = dir.join("musebridge.toml");
+        let mut cfg = Config::new_default();
+        cfg.token = "legacy-token-1234567890".into();
+        cfg.save(&legacy).unwrap();
+        let path = dir.join("musecodex.toml");
+        let (loaded, created) = ensure_config(&path).unwrap();
+        assert!(!created);
+        assert_eq!(loaded.token, "legacy-token-1234567890");
+        assert!(path.exists());
+        assert!(!legacy.exists());
+    }
+
+    #[test]
     fn save_and_reload_roots_and_bind_preserving_unknown_keys() {
         let dir = temp_dir("save");
         let folder = dir.join("docs");
         std::fs::create_dir_all(&folder).unwrap();
-        let path = dir.join("musebridge.toml");
+        let path = dir.join("musecodex.toml");
         std::fs::write(&path, "custom_key = \"keep-me\"\n").unwrap();
         let mut cfg = Config::new_default();
         cfg.add_root(&folder.to_string_lossy()).unwrap();
@@ -597,7 +623,7 @@ mod tests {
 
     #[test]
     fn invalid_folder_and_bind_rejected() {
-        assert!(validate_folder("/definitely/not/here/musebridge").is_err());
+        assert!(validate_folder("/definitely/not/here/musecodex").is_err());
         assert!(validate_folder("relative/path").is_err());
         assert!(validate_folder("").is_err());
         assert!(validate_bind("not-an-address").is_err());
