@@ -492,3 +492,109 @@ async fn outside_allowlist_rejected_in_every_mode() {
         );
     }
 }
+
+// ---- Chat inbox & commands ----------------------------------------------
+
+#[tokio::test]
+async fn chat_inbox_flow_order_reply_done() {
+    let fx = fixture();
+    let config_path = fx._dir.join("musecodex.toml");
+    let chat = musecodex::create_chat(&config_path, None).unwrap();
+    let order = musecodex::add_user_message(&config_path, &chat.id, "Crea un README").unwrap();
+    // Ela reads pending orders.
+    let (status, body) = get_json(app(&fx, false, 1024), "/v1/inbox").await;
+    assert_eq!(status, StatusCode::OK);
+    let orders = body["orders"].as_array().unwrap();
+    assert_eq!(orders.len(), 1);
+    assert_eq!(orders[0]["text"], "Crea un README");
+    assert_eq!(orders[0]["status"], "pending");
+    assert_eq!(orders[0]["chat_id"], chat.id);
+    // Mark in progress, then reply: reply marks the order done.
+    let (status, _) = post_json(
+        app(&fx, false, 1024),
+        "/v1/inbox/ack",
+        serde_json::json!({"message_id": order.id, "status": "in_progress"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = post_json(
+        app(&fx, false, 1024),
+        "/v1/reply",
+        serde_json::json!({
+            "chat_id": chat.id,
+            "text": "Hecho, README creado.",
+            "in_reply_to": order.id,
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, body) = get_json(app(&fx, false, 1024), "/v1/inbox").await;
+    assert_eq!(body["orders"].as_array().unwrap().len(), 0);
+    let chats = musecodex::load_chats(&musecodex::chats_path(&config_path));
+    assert_eq!(chats[0].messages.len(), 2);
+    assert_eq!(chats[0].messages[1].text, "Hecho, README creado.");
+    // No token, no inbox.
+    assert_eq!(
+        get(app(&fx, false, 1024), "/v1/inbox", None).await,
+        StatusCode::UNAUTHORIZED
+    );
+    // Paused blocks the inbox too.
+    assert_eq!(
+        get(app(&fx, true, 1024), "/v1/inbox", Some(TOKEN)).await,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn command_asks_first_then_runs_with_output_on_approval() {
+    let fx = fixture();
+    let (status, body) = post_json(
+        app_mode(&fx, "ask", vec![]),
+        "/v1/command",
+        serde_json::json!({"command": "echo hola-comando", "cwd": enc(&fx.root)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body["status"], "pending");
+    let id = body["id"].as_str().unwrap().to_string();
+    let applied =
+        musecodex::approve_proposal(&config_for(&fx), &fx._dir.join("musecodex.toml"), &id)
+            .unwrap();
+    assert_eq!(applied.exit_code, Some(0));
+    assert!(applied.output.unwrap().contains("hola-comando"));
+    let audit = std::fs::read_to_string(fx._dir.join("audit.jsonl")).unwrap();
+    assert!(audit.contains("command_executed"));
+}
+
+#[tokio::test]
+async fn command_full_approval_runs_and_outside_cwd_rejected() {
+    let fx = fixture();
+    let (status, body) = post_json(
+        app_mode(&fx, "full", vec![]),
+        "/v1/command",
+        serde_json::json!({"command": "echo automatico", "cwd": enc(&fx.root)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body["status"], "applied");
+    // Outside the allow-list is refused even in full approval.
+    let (status, _) = post_json(
+        app_mode(&fx, "full", vec![]),
+        "/v1/command",
+        serde_json::json!({"command": "echo pwned", "cwd": enc(&fx.outside)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // Denied command never runs: no output file appears.
+    let marker = fx.root.join("marker.txt");
+    let cmd = format!("echo x > {}", marker.display());
+    let (_, body) = post_json(
+        app_mode(&fx, "ask", vec![]),
+        "/v1/command",
+        serde_json::json!({"command": cmd, "cwd": enc(&fx.root)}),
+    )
+    .await;
+    let id = body["id"].as_str().unwrap().to_string();
+    musecodex::reject_proposal(&config_for(&fx), &fx._dir.join("musecodex.toml"), &id).unwrap();
+    assert!(!marker.exists());
+}
