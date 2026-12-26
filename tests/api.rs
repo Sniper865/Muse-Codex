@@ -1,8 +1,10 @@
 use axum::{
     body::Body,
+    extract::ConnectInfo,
     http::{Request, StatusCode},
 };
 use musecodex::{router, AppState, Config};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use tower::ServiceExt;
 
@@ -54,10 +56,11 @@ async fn get(app: axum::Router, uri: &str, token: Option<&str>) -> StatusCode {
     if let Some(t) = token {
         req = req.header("authorization", format!("Bearer {t}"));
     }
-    app.oneshot(req.body(Body::empty()).unwrap())
-        .await
-        .unwrap()
-        .status()
+    let mut request = req.body(Body::empty()).unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
+    app.oneshot(request).await.unwrap().status()
 }
 
 fn enc(p: &std::path::Path) -> String {
