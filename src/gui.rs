@@ -428,6 +428,10 @@ pub struct App {
     composer_focused: bool,
     last_chats_read: Instant,
     confirm_delete_chat: Option<String>,
+    /// Force the history to the last message on next frame (after
+    /// sending, and when a reply arrives).
+    scroll_chat_bottom: bool,
+    last_seen_chat: Option<(String, usize)>,
     chat_search: String,
     show_chat_search: bool,
     applied_theme: String,
@@ -438,10 +442,23 @@ pub struct App {
     file_action_name: String,
     selected_path: Option<PathBuf>,
     confirm_delete_path: Option<PathBuf>,
+    // Email wake-up result from the background sender thread
+    email_rx: Option<mpsc::Receiver<std::result::Result<(), String>>>,
+    email_is_test: bool,
     // Updates
     update_rx: Option<mpsc::Receiver<crate::update::UpdateEvent>>,
     update_available: Option<String>,
     update_busy: bool,
+}
+
+/// True while the chat's last order is pending or in progress and
+/// no Muse reply has landed after it: sending stays locked so two
+/// orders never run at once in the same chat.
+fn chat_waiting(chat: &Chat) -> bool {
+    match chat.messages.last() {
+        Some(last) => last.role == ChatRole::User && last.status != OrderStatus::Done,
+        None => false,
+    }
 }
 
 impl App {
@@ -493,6 +510,8 @@ impl App {
             composer_focused: false,
             last_chats_read: Instant::now() - Duration::from_secs(10),
             confirm_delete_chat: None,
+            scroll_chat_bottom: false,
+            last_seen_chat: None,
             chat_search: String::new(),
             show_chat_search: false,
             applied_theme: String::new(),
@@ -502,6 +521,8 @@ impl App {
             file_action_name: String::new(),
             selected_path: None,
             confirm_delete_path: None,
+            email_rx: None,
+            email_is_test: false,
             update_rx: Some(crate::update::check_in_background()),
             update_available: None,
             update_busy: false,
@@ -1090,6 +1111,26 @@ impl App {
         if self.active_chat.is_none() {
             self.active_chat = self.chats.last().map(|c| c.id.clone());
         }
+        if let Some(id) = &self.active_chat {
+            let count = self
+                .chats
+                .iter()
+                .find(|c| &c.id == id)
+                .map(|c| c.messages.len())
+                .unwrap_or(0);
+            let seen = (id.clone(), count);
+            if self.last_seen_chat.as_ref() != Some(&seen) {
+                if self
+                    .last_seen_chat
+                    .as_ref()
+                    .is_some_and(|(old_id, old_count)| old_id == id && count > *old_count)
+                {
+                    // A reply (or our own order) landed: jump to it.
+                    self.scroll_chat_bottom = true;
+                }
+                self.last_seen_chat = Some(seen);
+            }
+        }
     }
 
     fn new_chat(&mut self) {
@@ -1111,6 +1152,17 @@ impl App {
         if text.is_empty() {
             return;
         }
+        // One order at a time per chat: while the last one is
+        // pending or in progress, sending is locked.
+        if let Some(chat) = self
+            .active_chat
+            .as_ref()
+            .and_then(|id| self.chats.iter().find(|c| &c.id == id))
+        {
+            if chat_waiting(chat) {
+                return;
+            }
+        }
         let chat_id = match &self.active_chat {
             Some(id) => id.clone(),
             None => match create_chat(&self.config_path, None) {
@@ -1127,10 +1179,52 @@ impl App {
         match add_user_message(&self.config_path, &chat_id, &text) {
             Ok(_) => {
                 self.chat_input.clear();
+                self.scroll_chat_bottom = true;
+                // Wake the Muse by email so it checks the inbox
+                // now instead of at its next scheduled look.
+                if self.config.email_notify.is_ready() {
+                    let title = self
+                        .chats
+                        .iter()
+                        .find(|c| c.id == chat_id)
+                        .map(|c| c.title.clone())
+                        .unwrap_or_else(|| truncate_label(&text, 40));
+                    self.email_is_test = false;
+                    self.email_rx = Some(crate::notify::spawn_wake_email(
+                        self.config.email_notify.clone(),
+                        title,
+                        false,
+                    ));
+                }
                 self.last_chats_read = Instant::now() - Duration::from_secs(10);
                 self.refresh_chats();
             }
             Err(e) => self.message = Some((format!("No se pudo enviar: {e:#}"), true)),
+        }
+    }
+
+    fn poll_email(&mut self) {
+        let mut result = None;
+        if let Some(rx) = &self.email_rx {
+            if let Ok(res) = rx.try_recv() {
+                result = Some(res);
+            }
+        }
+        if let Some(res) = result {
+            self.email_rx = None;
+            match res {
+                Ok(()) if self.email_is_test => {
+                    self.message = Some((
+                        "Correo de prueba enviado. Si tu Muse lo recibe, el aviso funciona.".into(),
+                        false,
+                    ));
+                }
+                Ok(()) => {}
+                Err(e) => {
+                    self.message = Some((e, true));
+                }
+            }
+            self.email_is_test = false;
         }
     }
 
@@ -1919,7 +2013,7 @@ impl App {
     }
 
     /// Rounded composer with the send button inside, like Claude.
-    fn composer(&mut self, ui: &mut egui::Ui) {
+    fn composer(&mut self, ui: &mut egui::Ui, waiting: bool) {
         egui::Frame::new()
             .fill(pal().card)
             .stroke(egui::Stroke::new(1.0, pal().border))
@@ -1930,7 +2024,9 @@ impl App {
                 // (Dani's ask). Consume the key before the TextEdit
                 // sees it, or multiline would swallow it as newline.
                 let mut send_shortcut = false;
-                if self.composer_focused {
+                if waiting {
+                    self.composer_focused = false;
+                } else if self.composer_focused {
                     let ctrl_enter =
                         ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Enter));
                     if ctrl_enter {
@@ -1941,22 +2037,35 @@ impl App {
                         send_shortcut = true;
                     }
                 }
-                let edit = ui.add(
+                let edit = ui.add_enabled(
+                    !waiting,
                     egui::TextEdit::multiline(&mut self.chat_input)
-                        .hint_text("Dile a tu Muse qué hacer…")
+                        .hint_text(if waiting {
+                            "Esperando respuesta de tu Muse…"
+                        } else {
+                            "Dile a tu Muse qué hacer…"
+                        })
                         .desired_rows(2)
                         .desired_width(f32::INFINITY)
                         .frame(egui::Frame::NONE),
                 );
                 self.composer_focused = edit.has_focus();
                 ui.horizontal(|ui| {
+                    if waiting {
+                        ui.spinner();
+                    }
                     ui.label(
-                        egui::RichText::new("Intro para enviar · Ctrl+Intro, salto de línea")
-                            .size(11.5)
-                            .color(pal().muted),
+                        egui::RichText::new(if waiting {
+                            "Esperando respuesta de tu Muse…"
+                        } else {
+                            "Intro para enviar · Ctrl+Intro, salto de línea"
+                        })
+                        .size(11.5)
+                        .color(pal().muted),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let send = ui.add(
+                        let send = ui.add_enabled(
+                            !waiting,
                             egui::Button::new(
                                 egui::RichText::new(ph::ARROW_UP)
                                     .size(16.0)
@@ -1983,99 +2092,112 @@ impl App {
             .as_ref()
             .map(|c| c.messages.is_empty())
             .unwrap_or(true);
-        // Centered column, Claude width.
-        let width = ui.available_width().min(760.0);
-        let margin = ((ui.available_width() - width) / 2.0).max(0.0);
-        ui.horizontal(|ui| {
-            ui.add_space(margin);
-            ui.vertical(|ui| {
-                ui.set_width(width);
-                if is_empty {
-                    // New chat: big centered greeting + composer.
-                    ui.add_space((ui.available_height() * 0.28).max(40.0));
-                    ui.vertical_centered(|ui| {
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
-                        draw_mark(ui.painter(), rect.center(), 15.0);
-                        ui.add_space(10.0);
-                        ui.label(serif("Hola, Dani", 32.0));
-                        ui.add_space(6.0);
-                        ui.label(muted_text(
-                            "Pídeme lo que sea: crear un proyecto, un archivo, corregir código…",
-                        ));
-                    });
-                    ui.add_space(24.0);
-                    self.composer(ui);
-                } else {
-                    let chat = active.expect("non-empty chat");
-                    let composer_height = 118.0;
-                    let history_height =
-                        (ui.available_height() - composer_height - 12.0).max(120.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("chat_messages")
-                        .max_height(history_height)
-                        .min_scrolled_height(history_height)
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            ui.set_width(width - 8.0);
-                            for message in &chat.messages {
-                                match message.role {
-                                    ChatRole::User => {
-                                        // Dani: soft bubble, right aligned.
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::TOP),
-                                            |ui| {
-                                                egui::Frame::new()
-                                                    .fill(pal().bubble)
-                                                    .corner_radius(16.0)
-                                                    .inner_margin(egui::Margin::same(12))
-                                                    .show(ui, |ui| {
-                                                        ui.set_max_width(width * 0.72);
-                                                        ui.add(
-                                                            egui::Label::new(body(&message.text))
-                                                                .wrap(),
-                                                        );
-                                                    });
-                                            },
-                                        );
-                                        let (label, color) = match message.status {
-                                            OrderStatus::Pending => ("Pendiente", pal().amber),
-                                            OrderStatus::InProgress => ("En curso", pal().accent),
-                                            OrderStatus::Done => ("Hecho", pal().green),
-                                        };
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::TOP),
-                                            |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(label)
-                                                        .size(11.5)
-                                                        .color(color),
-                                                );
-                                            },
-                                        );
-                                    }
-                                    ChatRole::Muse => {
-                                        // Ela: plain text, left, no card.
-                                        ui.horizontal_top(|ui| {
-                                            let (rect, _) = ui.allocate_exact_size(
-                                                egui::vec2(22.0, 22.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            draw_mark(ui.painter(), rect.center(), 8.0);
-                                            ui.add(egui::Label::new(body(&message.text)).wrap());
-                                        });
-                                    }
-                                }
-                                ui.add_space(10.0);
-                            }
-                        });
-                    ui.add_space(8.0);
-                    self.composer(ui);
-                }
-                self.message_line(ui);
+        let waiting = active.as_ref().is_some_and(chat_waiting);
+        // Exact column rect: wrapping in ui.horizontal shrank the
+        // height to the content, leaving the composer floating in
+        // the upper third with a huge gap below (Dani's screenshot).
+        let full = ui.available_rect_before_wrap();
+        let width = full.width().min(760.0);
+        let column = egui::Rect::from_min_size(
+            egui::pos2(full.center().x - width / 2.0, full.top()),
+            egui::vec2(width, full.height()),
+        );
+        ui.allocate_rect(full, egui::Sense::hover());
+        let mut col = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(column)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
+        let ui = &mut col;
+        if is_empty {
+            // New chat, like Claude: greeting and composer in the
+            // middle of the screen. After the first message the
+            // composer drops to the bottom and stays there.
+            ui.add_space((full.height() * 0.5 - 170.0).max(24.0));
+            ui.vertical_centered(|ui| {
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                draw_mark(ui.painter(), rect.center(), 15.0);
+                ui.add_space(10.0);
+                ui.label(serif("Hola, Dani", 32.0));
+                ui.add_space(6.0);
+                ui.label(muted_text(
+                    "Pídeme lo que sea: crear un proyecto, un archivo, corregir código…",
+                ));
             });
-        });
+            ui.add_space(24.0);
+            self.composer(ui, false);
+        } else {
+            let chat = active.expect("non-empty chat");
+            let composer_height = 118.0;
+            let message_reserve = if self.message.is_some() { 30.0 } else { 0.0 };
+            let history_height =
+                (full.height() - composer_height - 8.0 - message_reserve).max(120.0);
+            let scroll_bottom = self.scroll_chat_bottom;
+            egui::ScrollArea::vertical()
+                .id_salt("chat_messages")
+                .max_height(history_height)
+                .min_scrolled_height(history_height)
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.set_width(width - 8.0);
+                    for message in &chat.messages {
+                        match message.role {
+                            ChatRole::User => {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::TOP),
+                                    |ui| {
+                                        egui::Frame::new()
+                                            .fill(pal().bubble)
+                                            .corner_radius(16.0)
+                                            .inner_margin(egui::Margin::same(12))
+                                            .show(ui, |ui| {
+                                                ui.set_max_width(width * 0.72);
+                                                ui.add(
+                                                    egui::Label::new(body(&message.text)).wrap(),
+                                                );
+                                            });
+                                    },
+                                );
+                                let (label, color) = match message.status {
+                                    OrderStatus::Pending => ("Pendiente", pal().amber),
+                                    OrderStatus::InProgress => ("En curso", pal().accent),
+                                    OrderStatus::Done => ("Hecho", pal().green),
+                                };
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::TOP),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(label).size(11.5).color(color),
+                                        );
+                                    },
+                                );
+                            }
+                            ChatRole::Muse => {
+                                ui.horizontal_top(|ui| {
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(22.0, 22.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    draw_mark(ui.painter(), rect.center(), 8.0);
+                                    ui.add(egui::Label::new(body(&message.text)).wrap());
+                                });
+                            }
+                        }
+                        ui.add_space(10.0);
+                    }
+                    if scroll_bottom {
+                        ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
+                    }
+                });
+            if scroll_bottom {
+                self.scroll_chat_bottom = false;
+            }
+            ui.add_space(8.0);
+            self.composer(ui, waiting);
+        }
+        self.message_line(ui);
     }
 
     fn projects_page(&mut self, ui: &mut egui::Ui) {
@@ -3081,6 +3203,139 @@ impl App {
         });
 
         card(ui, |ui| {
+            card_title(ui, "Avisar a tu Muse por correo");
+            ui.label(muted_text(
+                "Al enviar una orden en el chat, la app manda un correo breve a tu Muse para que revise la bandeja al momento, sin esperar a su revisión programada. El texto de la orden no se manda, solo el título del chat. Usa tu propio correo con una contraseña de aplicación; se guarda solo en este PC y solo se envía, cifrada con TLS, a tu servidor SMTP.",
+            ));
+            ui.add_space(10.0);
+            let mut enabled = self.config.email_notify.enabled;
+            if ui
+                .checkbox(
+                    &mut enabled,
+                    "Avisar a tu Muse por correo al enviar una orden",
+                )
+                .changed()
+            {
+                self.config.email_notify.enabled = enabled;
+            }
+            ui.add_space(8.0);
+            let field =
+                |ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str, password: bool| {
+                    ui.label(muted_text(label));
+                    ui.add(
+                        egui::TextEdit::singleline(value)
+                            .hint_text(hint)
+                            .password(password)
+                            .desired_width(360.0),
+                    );
+                    ui.add_space(6.0);
+                };
+            field(
+                ui,
+                "Correo de tu Muse",
+                &mut self.config.email_notify.muse_email,
+                "nombre@muse.ai",
+                false,
+            );
+            field(
+                ui,
+                "Tu correo (remitente, verificado con tu Muse si puedes)",
+                &mut self.config.email_notify.from_email,
+                "tu-correo@gmail.com",
+                false,
+            );
+            field(
+                ui,
+                "Servidor SMTP",
+                &mut self.config.email_notify.smtp_host,
+                "smtp.gmail.com",
+                false,
+            );
+            ui.label(muted_text("Puerto"));
+            ui.horizontal(|ui| {
+                for (port, label) in [(587_u16, "587 · STARTTLS"), (465_u16, "465 · TLS")] {
+                    let selected = self.config.email_notify.smtp_port == port;
+                    let button = egui::Button::new(
+                        egui::RichText::new(label).size(13.5).color(if selected {
+                            pal().on_accent
+                        } else {
+                            pal().ink
+                        }),
+                    )
+                    .fill(if selected { pal().accent } else { pal().card })
+                    .stroke(egui::Stroke::new(1.0, pal().border))
+                    .corner_radius(8.0)
+                    .min_size(egui::vec2(0.0, 32.0));
+                    if ui.add(button).clicked() {
+                        self.config.email_notify.smtp_port = port;
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            field(
+                ui,
+                "Usuario SMTP (normalmente tu correo)",
+                &mut self.config.email_notify.smtp_username,
+                "tu-correo@gmail.com",
+                false,
+            );
+            field(
+                ui,
+                "Contraseña de aplicación",
+                &mut self.config.email_notify.smtp_password,
+                "contraseña de aplicación, no la de tu cuenta",
+                true,
+            );
+            ui.label(muted_text(
+                "En Gmail: cuenta de Google, Seguridad, Contraseñas de aplicaciones. Sin cifrar nunca se manda: solo STARTTLS (587) o TLS (465).",
+            ));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if primary_button(ui, "Guardar aviso por correo").clicked() {
+                    if self.config.email_notify.enabled {
+                        match self.config.email_notify.validate() {
+                            Ok(()) => {
+                                if self.save() {
+                                    self.message = Some((
+                                        "Aviso por correo guardado. Al enviar una orden, tu Muse recibirá un correo.".into(),
+                                        false,
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                self.message = Some((format!("{e:#}"), true));
+                            }
+                        }
+                    } else if self.save() {
+                        self.message = Some(("Aviso por correo desactivado.".into(), false));
+                    }
+                }
+                let sending = self.email_rx.is_some();
+                if ui
+                    .add_enabled(!sending, egui::Button::new("Enviar correo de prueba"))
+                    .clicked()
+                {
+                    match self.config.email_notify.validate() {
+                        Ok(()) => {
+                            let _ = self.save();
+                            self.email_is_test = true;
+                            self.email_rx = Some(crate::notify::spawn_wake_email(
+                                self.config.email_notify.clone(),
+                                "prueba".into(),
+                                true,
+                            ));
+                            self.message =
+                                Some(("Enviando correo de prueba…".into(), false));
+                        }
+                        Err(e) => {
+                            self.message = Some((format!("{e:#}"), true));
+                        }
+                    }
+                }
+            });
+        });
+
+        card(ui, |ui| {
             card_title(ui, "Acerca de");
             ui.label(muted_text(&format!(
                 "Muse Codex v{}",
@@ -3145,6 +3400,7 @@ impl eframe::App for App {
         self.refresh_proposals();
         self.refresh_chats();
         self.poll_update();
+        self.poll_email();
         ui.ctx().request_repaint_after(Duration::from_millis(500));
 
         if self.needs_setup() {
@@ -3684,6 +3940,42 @@ mod tests {
             central_width > 1000.0,
             "central panel should get the rest of 1280, got {central_width}"
         );
+    }
+
+    #[test]
+    fn chat_waiting_locks_until_reply_or_done() {
+        use musecodex::{ChatMessage, OrderStatus};
+        let msg = |role, status| ChatMessage {
+            id: "m".into(),
+            role,
+            text: "x".into(),
+            created: String::new(),
+            status,
+        };
+        let chat = |messages| Chat {
+            id: "c".into(),
+            title: "t".into(),
+            created: String::new(),
+            updated: String::new(),
+            messages,
+        };
+        assert!(!chat_waiting(&chat(vec![])));
+        assert!(chat_waiting(&chat(vec![msg(
+            ChatRole::User,
+            OrderStatus::Pending
+        )])));
+        assert!(chat_waiting(&chat(vec![msg(
+            ChatRole::User,
+            OrderStatus::InProgress
+        )])));
+        assert!(!chat_waiting(&chat(vec![msg(
+            ChatRole::User,
+            OrderStatus::Done
+        )])));
+        assert!(!chat_waiting(&chat(vec![
+            msg(ChatRole::User, OrderStatus::Pending),
+            msg(ChatRole::Muse, OrderStatus::Done),
+        ])));
     }
 
     #[test]

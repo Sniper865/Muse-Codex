@@ -98,6 +98,102 @@ pub struct Config {
     /// (warm cream).
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// Optional email wake-up: when the user sends an order in the
+    /// chat, the app emails their Muse so it checks the inbox right
+    /// away instead of waiting for its next scheduled look. Off and
+    /// empty by default; nothing is sent until the user fills this in.
+    #[serde(default)]
+    pub email_notify: EmailNotify,
+}
+
+/// SMTP settings for the email wake-up. The app password lives only
+/// in this local config file and is only ever sent, over TLS, to
+/// the SMTP server the user configured here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EmailNotify {
+    #[serde(default)]
+    pub enabled: bool,
+    /// The Muse's own email address (e.g. name@muse.ai).
+    #[serde(default)]
+    pub muse_email: String,
+    #[serde(default)]
+    pub smtp_host: String,
+    /// 587 (STARTTLS) or 465 (implicit TLS). Plaintext SMTP is
+    /// never used, so the app password is never sent in the clear.
+    #[serde(default = "default_smtp_port")]
+    pub smtp_port: u16,
+    #[serde(default)]
+    pub smtp_username: String,
+    /// App password for the SMTP account, stored locally only.
+    #[serde(default)]
+    pub smtp_password: String,
+    /// Sender address; must be an address the SMTP account may
+    /// send from, and ideally one the user verified with Muse so
+    /// the wake-up counts as their own request.
+    #[serde(default)]
+    pub from_email: String,
+}
+
+fn default_smtp_port() -> u16 {
+    587
+}
+
+impl Default for EmailNotify {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            muse_email: String::new(),
+            smtp_host: String::new(),
+            smtp_port: default_smtp_port(),
+            smtp_username: String::new(),
+            smtp_password: String::new(),
+            from_email: String::new(),
+        }
+    }
+}
+
+impl EmailNotify {
+    /// Ready to send: switched on and every field filled in.
+    pub fn is_ready(&self) -> bool {
+        self.enabled && self.validate().is_ok()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        fn email_ok(value: &str) -> bool {
+            let value = value.trim();
+            !value.is_empty()
+                && !value.chars().any(|c| c.is_whitespace() || c.is_control())
+                && value.matches('@').count() == 1
+                && !value.starts_with('@')
+                && !value.ends_with('@')
+                && value.rsplit('@').next().is_some_and(|d| d.contains('.'))
+        }
+        if !email_ok(&self.muse_email) {
+            anyhow::bail!("pon el correo de tu Muse, por ejemplo nombre@muse.ai");
+        }
+        if !email_ok(&self.from_email) {
+            anyhow::bail!("pon tu correo remitente, el de la cuenta SMTP");
+        }
+        let host = self.smtp_host.trim();
+        if host.is_empty()
+            || host.contains("://")
+            || host
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || c == '/')
+        {
+            anyhow::bail!("pon el servidor SMTP, por ejemplo smtp.gmail.com");
+        }
+        if !matches!(self.smtp_port, 587 | 465) {
+            anyhow::bail!("el puerto SMTP debe ser 587 (STARTTLS) o 465 (TLS)");
+        }
+        if self.smtp_username.trim().is_empty() {
+            anyhow::bail!("pon el usuario SMTP, normalmente tu correo");
+        }
+        if self.smtp_password.is_empty() {
+            anyhow::bail!("pon la contraseña de aplicación de tu correo");
+        }
+        Ok(())
+    }
 }
 
 fn default_theme() -> String {
@@ -160,6 +256,7 @@ impl Config {
             start_with_windows: false,
             start_minimized: false,
             theme: default_theme(),
+            email_notify: EmailNotify::default(),
         }
     }
 
@@ -280,6 +377,33 @@ impl Config {
             toml::Value::Boolean(self.start_minimized),
         );
         table.insert("theme".into(), toml::Value::String(self.theme.clone()));
+        {
+            let n = &self.email_notify;
+            let mut t = toml::Table::new();
+            t.insert("enabled".into(), toml::Value::Boolean(n.enabled));
+            t.insert(
+                "muse_email".into(),
+                toml::Value::String(n.muse_email.clone()),
+            );
+            t.insert("smtp_host".into(), toml::Value::String(n.smtp_host.clone()));
+            t.insert(
+                "smtp_port".into(),
+                toml::Value::Integer(i64::from(n.smtp_port)),
+            );
+            t.insert(
+                "smtp_username".into(),
+                toml::Value::String(n.smtp_username.clone()),
+            );
+            t.insert(
+                "smtp_password".into(),
+                toml::Value::String(n.smtp_password.clone()),
+            );
+            t.insert(
+                "from_email".into(),
+                toml::Value::String(n.from_email.clone()),
+            );
+            table.insert("email_notify".into(), toml::Value::Table(t));
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
@@ -2696,6 +2820,48 @@ mod tests {
         assert_eq!(normalize_bind("0.0.0.0:9000"), "127.0.0.1:9000");
         assert_eq!(normalize_bind("garbage"), DEFAULT_BIND);
         assert_eq!(normalize_bind("127.0.0.1:0"), DEFAULT_BIND);
+    }
+
+    #[test]
+    fn email_notify_defaults_empty_and_validates() {
+        let cfg = Config::new_default();
+        assert!(!cfg.email_notify.enabled);
+        assert!(
+            cfg.email_notify.muse_email.is_empty(),
+            "no address baked in"
+        );
+        assert_eq!(cfg.email_notify.smtp_port, 587);
+        assert!(!cfg.email_notify.is_ready());
+
+        let mut n = EmailNotify {
+            enabled: true,
+            muse_email: "name@muse.ai".into(),
+            smtp_host: "smtp.gmail.com".into(),
+            smtp_port: 587,
+            smtp_username: "user@example.com".into(),
+            smtp_password: "app-password".into(),
+            from_email: "user@example.com".into(),
+        };
+        assert!(n.is_ready());
+        n.smtp_port = 25;
+        assert!(n.validate().is_err(), "plaintext port refused");
+        n.smtp_port = 465;
+        assert!(n.validate().is_ok());
+        n.muse_email = "not-an-email".into();
+        assert!(n.validate().is_err());
+        n.muse_email = "name@muse.ai".into();
+        n.smtp_host = "https://smtp.gmail.com".into();
+        assert!(n.validate().is_err());
+
+        // Round-trip through the config file keeps the settings.
+        let dir = temp_dir("email-notify");
+        let path = dir.join("musecodex.toml");
+        let mut cfg = Config::new_default();
+        n.smtp_host = "smtp.gmail.com".into();
+        cfg.email_notify = n;
+        cfg.save(&path).unwrap();
+        let loaded = Config::load(&path).unwrap();
+        assert_eq!(loaded.email_notify, cfg.email_notify);
     }
 
     #[test]

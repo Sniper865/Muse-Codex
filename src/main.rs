@@ -6,6 +6,7 @@
 #[cfg_attr(not(windows), allow(dead_code))]
 mod autostart;
 mod gui;
+mod notify;
 mod tailscale;
 mod tunnel;
 mod update;
