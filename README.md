@@ -36,7 +36,12 @@ Your Muse lives in the cloud, so the app cannot call it directly — the
 **Chat** page is an order inbox instead. You write in the app ("create a
 project called MiJuego and a README"), the message is stored locally in
 `%AppData%\MuseCodex\chats.json` with a Pending state, and your Muse
-reads pending orders over your Tailscale connection (`GET /v1/inbox`),
+reads pending orders over your Tailscale connection (`GET /v1/inbox`).
+There is no public webhook into a personal Muse, so the app cannot
+push orders to it; instead `GET /v1/inbox/wait` long-polls for up to
+25 seconds and answers the moment an order lands, so a Muse that is
+watching reacts in seconds, and one that checks on a schedule (for
+example every minute) still picks orders up on its next check,
 marks them In progress / Done, does the work under your permission
 settings, and answers back into the same chat (`POST /v1/reply`). You
 can keep several chats, create new ones and delete old ones; replies and
@@ -172,7 +177,7 @@ curl -H "Authorization: Bearer <your-token>" \
   "http://127.0.0.1:8765/v1/list?path=/home/you/Documents"
 ```
 
-## API (v0.6)
+## API (v0.6.3)
 
 | Endpoint | Auth | Description |
 |---|---|---|
@@ -189,6 +194,7 @@ curl -H "Authorization: Bearer <your-token>" \
 | `GET /v1/proposals` | yes | Proposal history and statuses |
 | `POST /v1/command` `{"command":...,"cwd":...}` | yes | Propose running a command in an allowed folder; output captured on approval |
 | `GET /v1/inbox` | yes | Pending and in-progress chat orders from the window |
+| `GET /v1/inbox/wait?timeout=25` | yes | Long-poll: waits up to 25 s, answers as soon as an order is pending |
 | `POST /v1/inbox/ack` `{"message_id":...,"status":"in_progress"}` | yes | Mark a chat order in progress or done |
 | `POST /v1/reply` `{"chat_id":...,"text":...}` | yes | Answer into the in-app chat (marks the order done with `in_reply_to`) |
 
