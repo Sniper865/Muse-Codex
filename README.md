@@ -15,12 +15,20 @@ decides, and Muse Codex executes locally — folder trees, text search and
 batch file reads happen in one pass on your machine instead of a round
 trip per file, so it feels fast.
 
-Written in Rust as a single lightweight binary with a warm, clean window:
-connection status, an in-app **chat** to give your Muse orders, your
-projects, a built-in editor with syntax highlighting and tabs, approvals
-with visual diffs, a live activity log, and settings. Setup is two steps:
-choose a folder, press Connect. Writing and running commands happen
-**only with your permission** (see Permissions below).
+Written in Rust as a single lightweight binary with a clean,
+Claude-style window — dark by default (warm-cream light theme in
+Settings), interface in Spanish, narrow sidebar with your chats and
+sessions, no giant cards. In-app **chat** to give your Muse orders,
+projects, a built-in editor with syntax highlighting and tabs,
+approvals with visual diffs, a live activity log, and settings. Setup
+is two steps: choose a folder, press Connect — **only the first
+time**. From then on, opening the app connects automatically over
+Tailscale (setting "Connect automatically on start", on by default;
+pressing Disconnect is remembered until you press Connect again).
+Optionally it can also start with Windows, minimized to the taskbar.
+Writing and running commands happen **only with your permission**
+(see Permissions below). Writing a file into folders that do not
+exist yet creates those folders inside the allow-list.
 
 ## Chat: giving orders from the app
 
@@ -164,7 +172,7 @@ curl -H "Authorization: Bearer <your-token>" \
   "http://127.0.0.1:8765/v1/list?path=/home/you/Documents"
 ```
 
-## API (v0.5)
+## API (v0.6)
 
 | Endpoint | Auth | Description |
 |---|---|---|
@@ -196,10 +204,16 @@ oversized or binary files are rejected.
   built-in editor, project management, Claude-Code-style permission
   modes (ask / always-allow rules / full approval), diffs, change
   history with undo, Velopack Setup.exe and in-app updates.
-- **v0.5 — chat inbox, commands, better icons** (this release): give
-  orders from inside the app and get answers there, create projects and
-  files from the window, commands with approval and captured output,
+- **v0.5 — chat inbox, commands, better icons**: give orders from
+  inside the app and get answers there, create projects and files
+  from the window, commands with approval and captured output,
   Phosphor icon set.
+- **v0.6 — Claude-clean interface, auto-connect** (this release):
+  dark Claude-style redesign in Spanish (narrow sidebar with chats,
+  centered greeting and composer, no giant cards; light cream theme
+  optional), automatic connection on open, optional start with
+  Windows minimized, writes create missing parent folders, and the
+  Tailscale HTTPS-consent link is shown instead of timing out.
 - Later: tray mode, signed releases.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and
@@ -214,12 +228,19 @@ chats— pueda ver las carpetas y proyectos que tú autorices, a través de tu
 red privada de Tailscale o, si no quieres Tailscale, el túnel saliente integrado.
 La arquitectura es **cerebro en la nube, manos en tu PC**: tu Muse decide y
 Muse Codex trabaja localmente (árbol de carpetas, búsqueda de texto y lectura
-de varios archivos en una sola petición), así va rápido. Ventana cálida y clara
-con estado de conexión, tus carpetas, registro de lo que ha leído y ajustes;
-el setup son dos pasos: elegir carpeta y pulsar Connect. La v0.5 trae
-**chat interno** para dar órdenes a tu Muse desde la app, editor con
-resaltado y pestañas, gestión de proyectos, permisos estilo Claude Code,
-comandos con aprobación e instalador con actualizaciones.
+de varios archivos en una sola petición), así va rápido. La v0.6 rehace la
+interfaz limpia como Claude: tema oscuro por defecto (claro crema en
+Ajustes), barra lateral estrecha con tus chats y sesiones, saludo y caja de
+texto centrados, sin tarjetas gigantes, todo en español. El setup son dos
+pasos: elegir carpeta y pulsar Conectar, **solo la primera vez**; después,
+al abrir la app se conecta sola por Tailscale (ajuste «Conectar
+automáticamente al abrir», activado por defecto; si desconectas a mano se
+recuerda hasta que vuelvas a conectar). También puede arrancar con Windows,
+minimizada en la barra de tareas. Trae además **chat interno** para dar
+órdenes a tu Muse desde la app, editor con resaltado y pestañas, gestión
+de proyectos, permisos estilo Claude Code, comandos con aprobación e
+instalador con actualizaciones. Escribir en carpetas que aún no existen las
+crea dentro de la lista autorizada.
 
 Chat: tu Muse vive en la nube y la app no puede llamarlo directamente,
 así que la página **Chat** es un buzón de órdenes. Escribes en la app
@@ -266,7 +287,7 @@ Uso paso a paso:
    La primera vez crea la configuración en `%AppData%\MuseCodex` con un
    token nuevo.
 3. Elige una carpeta que tu Muse pueda ver.
-4. Pulsa **Connect your Muse**. La app comprueba Tailscale, activa
+4. Pulsa **Conecta tu Muse** (solo la primera vez; después conecta sola al abrir). La app comprueba Tailscale, activa
    `tailscale serve` para el puente y te muestra tu dirección privada
    `https://<tu-pc>.<tu-tailnet>.ts.net`, lista para copiar. Si falta
    Tailscale, no has iniciado sesión o MagicDNS/HTTPS está apagado, la

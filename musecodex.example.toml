@@ -13,3 +13,7 @@ audit_log = "musecodex-audit.jsonl"
 # Allow-list, backups, trash, audit and pause apply in every mode.
 permission_mode = "ask"
 always_allow = []         # e.g. [{ kind = "edit", root = "C:\\Users\\you\\Project" }]
+auto_connect = true       # Connect over Tailscale automatically on open (after the first manual Connect)
+start_with_windows = false
+start_minimized = false   # Open minimized to the taskbar when starting with Windows
+theme = "dark"            # "dark" (Claude-style) or "light" (warm cream)
