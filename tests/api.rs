@@ -47,6 +47,10 @@ fn app(fx: &Fixture, paused: bool, max_read: u64) -> axum::Router {
         max_read_bytes: max_read,
         paused,
         audit_log: fx._dir.join("audit.jsonl"),
+        project_last_used: Default::default(),
+        permission_mode: "ask".into(),
+        always_allow: Vec::new(),
+        project_permission_modes: Default::default(),
     };
     router(AppState::new(config, &fx._dir.join("musecodex.toml")))
 }
@@ -299,4 +303,192 @@ async fn read_many_batches_and_isolates_failures() {
     // Outside allow-list and oversized fail per-file, not the request.
     assert_eq!(results[2]["ok"], false);
     assert_eq!(results[3]["ok"], false);
+}
+
+// ---- Permissions & proposals -------------------------------------------
+
+fn app_mode(fx: &Fixture, mode: &str, rules: Vec<musecodex::AllowRule>) -> axum::Router {
+    let config = Config {
+        bind: "127.0.0.1:0".to_string(),
+        token: TOKEN.to_string(),
+        allowed_roots: vec![fx.root.clone()],
+        max_read_bytes: 1024,
+        paused: false,
+        audit_log: fx._dir.join("audit.jsonl"),
+        project_last_used: Default::default(),
+        permission_mode: mode.to_string(),
+        always_allow: rules,
+        project_permission_modes: Default::default(),
+    };
+    router(AppState::new(config, &fx._dir.join("musecodex.toml")))
+}
+
+fn config_for(fx: &Fixture) -> Config {
+    Config {
+        bind: "127.0.0.1:0".to_string(),
+        token: TOKEN.to_string(),
+        allowed_roots: vec![fx.root.clone()],
+        max_read_bytes: 1024,
+        paused: false,
+        audit_log: fx._dir.join("audit.jsonl"),
+        project_last_used: Default::default(),
+        permission_mode: "ask".into(),
+        always_allow: Vec::new(),
+        project_permission_modes: Default::default(),
+    }
+}
+
+async fn post_json(
+    app: axum::Router,
+    uri: &str,
+    payload: serde_json::Value,
+) -> (StatusCode, serde_json::Value) {
+    let mut request = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn ask_mode_blocks_until_approved_then_writes_with_backup() {
+    let fx = fixture();
+    let target = fx.root.join("hello.txt");
+    let (status, body) = post_json(
+        app_mode(&fx, "ask", vec![]),
+        "/v1/write",
+        serde_json::json!({"path": enc(&target), "content": "nuevo contenido"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body["status"], "pending");
+    // Not written yet.
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "hola muse");
+    let id = body["id"].as_str().unwrap().to_string();
+    let applied =
+        musecodex::approve_proposal(&config_for(&fx), &fx._dir.join("musecodex.toml"), &id)
+            .unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "nuevo contenido");
+    // Backup of the previous version exists.
+    let backup = applied.backup.expect("backup recorded");
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), "hola muse");
+    // Undo restores it.
+    musecodex::undo_proposal(&config_for(&fx), &fx._dir.join("musecodex.toml"), &id).unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "hola muse");
+}
+
+#[tokio::test]
+async fn deny_writes_nothing() {
+    let fx = fixture();
+    let target = fx.root.join("hello.txt");
+    let (_, body) = post_json(
+        app_mode(&fx, "ask", vec![]),
+        "/v1/edit",
+        serde_json::json!({"path": enc(&target), "old_text": "hola", "new_text": "adios"}),
+    )
+    .await;
+    let id = body["id"].as_str().unwrap().to_string();
+    musecodex::reject_proposal(&config_for(&fx), &fx._dir.join("musecodex.toml"), &id).unwrap();
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "hola muse");
+    let audit = std::fs::read_to_string(fx._dir.join("audit.jsonl")).unwrap();
+    assert!(audit.contains("proposal_rejected"));
+}
+
+#[tokio::test]
+async fn always_allow_rule_skips_asking_for_that_kind_and_project() {
+    let fx = fixture();
+    let rules = vec![musecodex::AllowRule {
+        kind: "edit".into(),
+        root: fx.root.clone(),
+    }];
+    let target = fx.root.join("hello.txt");
+    let (status, body) = post_json(
+        app_mode(&fx, "rules", rules),
+        "/v1/edit",
+        serde_json::json!({"path": enc(&target), "old_text": "hola", "new_text": "buenas"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body["status"], "applied");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "buenas muse");
+    // A different kind still asks.
+    let (_, body) = post_json(
+        app_mode(
+            &fx,
+            "rules",
+            vec![musecodex::AllowRule {
+                kind: "edit".into(),
+                root: fx.root.clone(),
+            }],
+        ),
+        "/v1/delete",
+        serde_json::json!({"path": enc(&target)}),
+    )
+    .await;
+    assert_eq!(body["status"], "pending");
+    assert!(target.exists());
+}
+
+#[tokio::test]
+async fn full_approval_writes_without_proposal_wait_but_with_backup_and_audit() {
+    let fx = fixture();
+    let target = fx.root.join("hello.txt");
+    let (status, body) = post_json(
+        app_mode(&fx, "full", vec![]),
+        "/v1/write",
+        serde_json::json!({"path": enc(&target), "content": "automatico"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body["status"], "applied");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "automatico");
+    let backups: Vec<_> = std::fs::read_dir(fx._dir.join("backups"))
+        .unwrap()
+        .collect();
+    assert_eq!(backups.len(), 1);
+    let audit = std::fs::read_to_string(fx._dir.join("audit.jsonl")).unwrap();
+    assert!(audit.contains("auto_approved"));
+    // Delete in full mode goes to trash, never unlinks.
+    let (_, body) = post_json(
+        app_mode(&fx, "full", vec![]),
+        "/v1/delete",
+        serde_json::json!({"path": enc(&target)}),
+    )
+    .await;
+    assert_eq!(body["status"], "applied");
+    assert!(!target.exists());
+    let trash: Vec<_> = std::fs::read_dir(fx._dir.join("trash")).unwrap().collect();
+    assert_eq!(trash.len(), 1);
+}
+
+#[tokio::test]
+async fn outside_allowlist_rejected_in_every_mode() {
+    let fx = fixture();
+    for mode in ["ask", "rules", "full"] {
+        let (status, _) = post_json(
+            app_mode(&fx, mode, vec![]),
+            "/v1/write",
+            serde_json::json!({
+                "path": enc(&fx.outside.join("secret.txt")),
+                "content": "pwned"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mode {mode}");
+        assert_eq!(
+            std::fs::read_to_string(fx.outside.join("secret.txt")).unwrap(),
+            "secret"
+        );
+    }
 }
