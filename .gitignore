@@ -1,6 +1,6 @@
 /target
-musebridge.toml
-musebridge.state.json
-musebridge-audit.jsonl
+musecodex.toml
+musecodex.state.json
+musecodex-audit.jsonl
 *.log
 .DS_Store
