@@ -51,6 +51,12 @@ fn app(fx: &Fixture, paused: bool, max_read: u64) -> axum::Router {
         permission_mode: "ask".into(),
         always_allow: Vec::new(),
         project_permission_modes: Default::default(),
+        auto_connect: true,
+        user_disconnected: false,
+        has_connected_once: Some(true),
+        start_with_windows: false,
+        start_minimized: false,
+        theme: "dark".into(),
     };
     router(AppState::new(config, &fx._dir.join("musecodex.toml")))
 }
@@ -319,6 +325,12 @@ fn app_mode(fx: &Fixture, mode: &str, rules: Vec<musecodex::AllowRule>) -> axum:
         permission_mode: mode.to_string(),
         always_allow: rules,
         project_permission_modes: Default::default(),
+        auto_connect: true,
+        user_disconnected: false,
+        has_connected_once: Some(true),
+        start_with_windows: false,
+        start_minimized: false,
+        theme: "dark".into(),
     };
     router(AppState::new(config, &fx._dir.join("musecodex.toml")))
 }
@@ -335,6 +347,12 @@ fn config_for(fx: &Fixture) -> Config {
         permission_mode: "ask".into(),
         always_allow: Vec::new(),
         project_permission_modes: Default::default(),
+        auto_connect: true,
+        user_disconnected: false,
+        has_connected_once: Some(true),
+        start_with_windows: false,
+        start_minimized: false,
+        theme: "dark".into(),
     }
 }
 
@@ -597,4 +615,77 @@ async fn command_full_approval_runs_and_outside_cwd_rejected() {
     let id = body["id"].as_str().unwrap().to_string();
     musecodex::reject_proposal(&config_for(&fx), &fx._dir.join("musecodex.toml"), &id).unwrap();
     assert!(!marker.exists());
+}
+
+// ---- v0.6: write into folders that do not exist yet --------------------
+
+#[tokio::test]
+async fn write_creates_missing_parent_folders_inside_allowlist() {
+    let fx = fixture();
+    // The real v0.5 failure: PruebaMuse\prueba_2\hola.txt before
+    // prueba_2 existed returned 404 "path is not writable".
+    let target = fx.root.join("prueba_2").join("deep").join("hola.txt");
+    let (status, body) = post_json(
+        app_mode(&fx, "full", vec![]),
+        "/v1/write",
+        serde_json::json!({"path": enc(&target), "content": "hola desde carpeta nueva"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body["status"], "applied");
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "hola desde carpeta nueva"
+    );
+}
+
+#[tokio::test]
+async fn write_into_missing_folders_outside_allowlist_still_rejected() {
+    let fx = fixture();
+    for mode in ["ask", "full"] {
+        let target = fx.outside.join("nueva").join("secret2.txt");
+        let (status, _) = post_json(
+            app_mode(&fx, mode, vec![]),
+            "/v1/write",
+            serde_json::json!({"path": enc(&target), "content": "pwned"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mode {mode}");
+        assert!(!fx.outside.join("nueva").exists());
+    }
+    // `..` in a not-yet-existing path cannot escape either.
+    let sneaky = fx.root.join("..").join("outside").join("nueva.txt");
+    let (status, _) = post_json(
+        app_mode(&fx, "full", vec![]),
+        "/v1/write",
+        serde_json::json!({"path": enc(&sneaky), "content": "pwned"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(!fx.outside.join("nueva.txt").exists());
+}
+
+#[test]
+fn auto_connect_defaults_and_disconnect_memory() {
+    // Fresh config: auto-connect on, but first Connect is manual.
+    let mut cfg = Config::new_default();
+    cfg.allowed_roots = vec![std::env::temp_dir()];
+    assert!(cfg.auto_connect);
+    assert!(!cfg.connected_once());
+    assert!(!cfg.should_auto_connect());
+    // After the first successful connection it auto-connects.
+    cfg.has_connected_once = Some(true);
+    assert!(cfg.should_auto_connect());
+    // Manual disconnect is remembered until the user reconnects.
+    cfg.user_disconnected = true;
+    assert!(!cfg.should_auto_connect());
+    cfg.user_disconnected = false;
+    // The setting can turn it off entirely.
+    cfg.auto_connect = false;
+    assert!(!cfg.should_auto_connect());
+    // A pre-v0.6 config (field absent) counts as already connected.
+    cfg.auto_connect = true;
+    cfg.has_connected_once = None;
+    assert!(cfg.connected_once());
+    assert!(cfg.should_auto_connect());
 }
