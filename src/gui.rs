@@ -3,15 +3,17 @@
 //!
 //! Look and feel: warm cream, terracotta accent, serif display titles and
 //! a quiet sidebar — a home for your Muse, not a server panel. Icons are
-//! drawn with the egui painter (no icon font, so no tofu boxes), and the
-//! token is never shown on screen unless explicitly revealed.
+//! Phosphor (egui-phosphor, MIT), and the token is never shown on screen
+//! unless explicitly revealed. Chat is an order inbox for the Muse.
 
 use anyhow::Result;
 use eframe::egui;
+use egui_phosphor::regular as ph;
 use musecodex::{
-    approve_proposal, audit_path, is_unspecified_bind, load_proposals, load_shared_state,
-    proposals_path, reject_proposal, save_shared_state, state_path_for, undo_proposal,
-    validate_bind, AllowRule, Config, Proposal, ProposalKind, ProposalStatus, SharedState,
+    add_user_message, approve_proposal, audit_path, chats_path, create_chat, delete_chat,
+    is_unspecified_bind, load_chats, load_proposals, load_shared_state, proposals_path,
+    reject_proposal, save_shared_state, state_path_for, undo_proposal, validate_bind, AllowRule,
+    Chat, ChatRole, Config, OrderStatus, Proposal, ProposalKind, ProposalStatus, SharedState,
 };
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
@@ -106,89 +108,14 @@ fn quiet_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Icon {
-    Home,
-    Folder,
-    Activity,
-    Settings,
-    Check,
+/// Phosphor icon glyph as rich text (egui-phosphor registers the font
+/// as a Proportional fallback in install_fonts).
+fn icon(glyph: &str, size: f32, color: egui::Color32) -> egui::RichText {
+    egui::RichText::new(glyph).size(size).color(color)
 }
 
-/// Small line icons drawn with the painter, so nothing depends on an
-/// icon font being present.
-fn draw_icon(painter: &egui::Painter, rect: egui::Rect, icon: Icon, color: egui::Color32) {
-    let stroke = egui::Stroke::new(1.7, color);
-    let c = rect.center();
-    let s = rect.width() / 2.0;
-    match icon {
-        Icon::Home => {
-            let roof_l = egui::pos2(c.x - s, c.y - s * 0.15);
-            let roof_t = egui::pos2(c.x, c.y - s);
-            let roof_r = egui::pos2(c.x + s, c.y - s * 0.15);
-            painter.line_segment([roof_l, roof_t], stroke);
-            painter.line_segment([roof_t, roof_r], stroke);
-            let body_rect = egui::Rect::from_min_max(
-                egui::pos2(c.x - s * 0.68, c.y - s * 0.28),
-                egui::pos2(c.x + s * 0.68, c.y + s * 0.9),
-            );
-            painter.rect_stroke(body_rect, 2.0, stroke, egui::StrokeKind::Middle);
-        }
-        Icon::Folder => {
-            let body_rect = egui::Rect::from_min_max(
-                egui::pos2(c.x - s, c.y - s * 0.55),
-                egui::pos2(c.x + s, c.y + s * 0.8),
-            );
-            painter.rect_stroke(body_rect, 3.0, stroke, egui::StrokeKind::Middle);
-            painter.line_segment(
-                [
-                    egui::pos2(c.x - s, c.y - s * 0.55),
-                    egui::pos2(c.x - s * 0.35, c.y - s * 0.55),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    egui::pos2(c.x - s * 0.35, c.y - s * 0.55),
-                    egui::pos2(c.x - s * 0.1, c.y - s * 0.2),
-                ],
-                stroke,
-            );
-        }
-        Icon::Activity => {
-            for (i, w) in [1.0_f32, 0.65, 0.85].iter().enumerate() {
-                let y = c.y - s * 0.6 + i as f32 * s * 0.6;
-                painter.line_segment(
-                    [egui::pos2(c.x - s, y), egui::pos2(c.x - s + 2.0 * s * w, y)],
-                    stroke,
-                );
-            }
-        }
-        Icon::Settings => {
-            painter.circle_stroke(c, s * 0.42, stroke);
-            for i in 0..6 {
-                let a = i as f32 * std::f32::consts::FRAC_PI_3;
-                let dir = egui::vec2(a.cos(), a.sin());
-                painter.line_segment([c + dir * s * 0.62, c + dir * s * 0.95], stroke);
-            }
-        }
-        Icon::Check => {
-            painter.line_segment(
-                [
-                    egui::pos2(c.x - s * 0.8, c.y + s * 0.05),
-                    egui::pos2(c.x - s * 0.25, c.y + s * 0.65),
-                ],
-                egui::Stroke::new(2.2, color),
-            );
-            painter.line_segment(
-                [
-                    egui::pos2(c.x - s * 0.25, c.y + s * 0.65),
-                    egui::pos2(c.x + s * 0.85, c.y - s * 0.7),
-                ],
-                egui::Stroke::new(2.2, color),
-            );
-        }
-    }
+fn icon_label(ui: &mut egui::Ui, glyph: &str, size: f32, color: egui::Color32) {
+    ui.label(icon(glyph, size, color));
 }
 
 /// Muse Codex's own mark: a warm four-point spark.
@@ -212,11 +139,19 @@ fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
 #[derive(PartialEq, Clone, Copy)]
 enum Page {
     Status,
+    Chat,
     Folders,
     Editor,
     Approvals,
     Activity,
     Settings,
+}
+
+#[derive(Clone, PartialEq)]
+enum FileAction {
+    NewFile(PathBuf),
+    NewFolder(PathBuf),
+    Rename(PathBuf),
 }
 
 struct OpenFile {
@@ -305,6 +240,19 @@ pub struct App {
     // Approvals / history
     proposals: Vec<Proposal>,
     last_proposals_read: Instant,
+    // Chat inbox
+    chats: Vec<Chat>,
+    active_chat: Option<String>,
+    chat_input: String,
+    last_chats_read: Instant,
+    confirm_delete_chat: Option<String>,
+    // New project / file actions
+    new_project_parent: Option<PathBuf>,
+    new_project_name: String,
+    file_action: Option<FileAction>,
+    file_action_name: String,
+    selected_path: Option<PathBuf>,
+    confirm_delete_path: Option<PathBuf>,
     // Updates
     update_rx: Option<mpsc::Receiver<crate::update::UpdateEvent>>,
     update_available: Option<String>,
@@ -352,6 +300,17 @@ impl App {
             text_results: Vec::new(),
             proposals: Vec::new(),
             last_proposals_read: Instant::now() - Duration::from_secs(10),
+            chats: Vec::new(),
+            active_chat: None,
+            chat_input: String::new(),
+            last_chats_read: Instant::now() - Duration::from_secs(10),
+            confirm_delete_chat: None,
+            new_project_parent: None,
+            new_project_name: String::new(),
+            file_action: None,
+            file_action_name: String::new(),
+            selected_path: None,
+            confirm_delete_path: None,
             update_rx: Some(crate::update::check_in_background()),
             update_available: None,
             update_busy: false,
@@ -839,6 +798,53 @@ impl App {
         self.proposals = load_proposals(&proposals_path(&self.config_path));
     }
 
+    fn refresh_chats(&mut self) {
+        if self.last_chats_read.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.last_chats_read = Instant::now();
+        self.chats = load_chats(&chats_path(&self.config_path));
+        if self.active_chat.is_none() {
+            self.active_chat = self.chats.last().map(|c| c.id.clone());
+        }
+    }
+
+    fn pending_orders(&self) -> usize {
+        self.chats
+            .iter()
+            .flat_map(|c| c.messages.iter())
+            .filter(|m| m.role == ChatRole::User && m.status != OrderStatus::Done)
+            .count()
+    }
+
+    fn send_chat_message(&mut self) {
+        let text = self.chat_input.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        let chat_id = match &self.active_chat {
+            Some(id) => id.clone(),
+            None => match create_chat(&self.config_path, None) {
+                Ok(chat) => {
+                    self.active_chat = Some(chat.id.clone());
+                    chat.id
+                }
+                Err(e) => {
+                    self.message = Some((format!("Could not create chat: {e:#}"), true));
+                    return;
+                }
+            },
+        };
+        match add_user_message(&self.config_path, &chat_id, &text) {
+            Ok(_) => {
+                self.chat_input.clear();
+                self.last_chats_read = Instant::now() - Duration::from_secs(10);
+                self.refresh_chats();
+            }
+            Err(e) => self.message = Some((format!("Could not send: {e:#}"), true)),
+        }
+    }
+
     fn poll_update(&mut self) {
         let mut event = None;
         if let Some(rx) = &self.update_rx {
@@ -918,6 +924,116 @@ impl App {
                 self.message = Some((format!("Saved {}", path.display()), false));
             }
             Err(e) => self.message = Some((format!("Could not save: {e}"), true)),
+        }
+    }
+
+    fn apply_file_action(&mut self, action: FileAction) {
+        let name = self.file_action_name.trim().to_string();
+        if name.is_empty()
+            || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+            || name == "."
+            || name == ".."
+        {
+            self.message = Some(("Use a plain file or folder name.".into(), true));
+            return;
+        }
+        let roots = self.config.canonical_roots();
+        let inside = |path: &Path| roots.iter().any(|r| path.starts_with(r));
+        let result: std::result::Result<PathBuf, String> = (|| {
+            match &action {
+                FileAction::NewFile(dir) => {
+                    let target = dir.join(&name);
+                    if !inside(dir) {
+                        return Err("Outside the authorized projects.".into());
+                    }
+                    if target.exists() {
+                        return Err("That file already exists.".into());
+                    }
+                    std::fs::write(&target, "").map_err(|e| e.to_string())?;
+                    Ok(target)
+                }
+                FileAction::NewFolder(dir) => {
+                    let target = dir.join(&name);
+                    if !inside(dir) {
+                        return Err("Outside the authorized projects.".into());
+                    }
+                    if target.exists() {
+                        return Err("That folder already exists.".into());
+                    }
+                    std::fs::create_dir(&target).map_err(|e| e.to_string())?;
+                    Ok(target)
+                }
+                FileAction::Rename(path) => {
+                    let parent = path.parent().ok_or("No parent folder.")?;
+                    let target = parent.join(&name);
+                    if !inside(parent) {
+                        return Err("Outside the authorized projects.".into());
+                    }
+                    if target.exists() {
+                        return Err("That name already exists here.".into());
+                    }
+                    std::fs::rename(path, &target).map_err(|e| e.to_string())?;
+                    // Keep open tabs pointing at the renamed file.
+                    for file in self.open_files.iter_mut() {
+                        if file.path == *path {
+                            file.path = target.clone();
+                        }
+                    }
+                    Ok(target)
+                }
+            }
+        })();
+        match result {
+            Ok(target) => {
+                self.file_action = None;
+                self.selected_path = Some(target.clone());
+                if target.is_file() {
+                    self.open_file(target.clone());
+                } else {
+                    self.expanded_dirs.insert(target.clone());
+                }
+                self.message = Some((format!("Done: {}", target.display()), false));
+            }
+            Err(e) => self.message = Some((e, true)),
+        }
+    }
+
+    fn delete_to_trash(&mut self, target: PathBuf) {
+        let roots = self.config.canonical_roots();
+        if !roots.iter().any(|r| target.starts_with(r)) {
+            self.message = Some(("Outside the authorized projects.".into(), true));
+            return;
+        }
+        let dir = self
+            .config_path
+            .parent()
+            .map(|d| d.to_path_buf())
+            .unwrap_or_default();
+        let trash_dir = dir.join("trash");
+        let _ = std::fs::create_dir_all(&trash_dir);
+        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S%.3f");
+        let name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".into());
+        let dest = trash_dir.join(format!("{stamp}-{name}"));
+        let moved = std::fs::rename(&target, &dest).or_else(|_| {
+            if target.is_dir() {
+                Err(std::io::Error::other("could not move folder to trash"))
+            } else {
+                std::fs::copy(&target, &dest).and_then(|_| std::fs::remove_file(&target))
+            }
+        });
+        match moved {
+            Ok(()) => {
+                self.open_files.retain(|f| f.path != target);
+                if self.active_tab >= self.open_files.len() && self.active_tab > 0 {
+                    self.active_tab -= 1;
+                }
+                self.selected_path = None;
+                self.message = Some((format!("Moved to trash: {}", target.display()), false));
+            }
+            Err(e) => self.message = Some((format!("Could not delete: {e}"), true)),
         }
     }
 
@@ -1008,9 +1124,7 @@ impl App {
             } else {
                 for root in &roots {
                     ui.horizontal(|ui| {
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-                        draw_icon(ui.painter(), rect, Icon::Check, GREEN);
+                        icon_label(ui, ph::CHECK_CIRCLE, 18.0, GREEN);
                         ui.label(body(&root.display().to_string()));
                     });
                     ui.add_space(4.0);
@@ -1352,9 +1466,7 @@ impl App {
             } else {
                 for root in &roots {
                     ui.horizontal(|ui| {
-                        let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
-                        draw_icon(ui.painter(), rect, Icon::Folder, MUTED);
+                        icon_label(ui, ph::FOLDER, 18.0, MUTED);
                         ui.label(body(&root.display().to_string()));
                     });
                     ui.add_space(4.0);
@@ -1503,6 +1615,240 @@ impl App {
         }));
     }
 
+    fn chat_page(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            icon_label(ui, ph::CHAT_CIRCLE_TEXT, 26.0, ACCENT);
+            ui.label(serif("Chat with your Muse", 28.0));
+        });
+        ui.add_space(6.0);
+        ui.label(muted_text(
+            "Write orders here. Your Muse reads them over your private Tailscale network and answers in this chat. File changes still follow your permission settings in Approvals.",
+        ));
+        ui.add_space(16.0);
+
+        ui.horizontal_top(|ui| {
+            // Chat list
+            egui::Frame::new()
+                .fill(CARD)
+                .stroke(egui::Stroke::new(1.0, BORDER))
+                .corner_radius(16.0)
+                .inner_margin(egui::Margin::same(14))
+                .show(ui, |ui| {
+                    ui.set_width(220.0);
+                    if primary_button(ui, &format!("{}  New chat", ph::PLUS)).clicked() {
+                        match create_chat(&self.config_path, None) {
+                            Ok(chat) => {
+                                self.active_chat = Some(chat.id);
+                                self.last_chats_read =
+                                    Instant::now() - Duration::from_secs(10);
+                                self.refresh_chats();
+                            }
+                            Err(e) => {
+                                self.message =
+                                    Some((format!("Could not create chat: {e:#}"), true));
+                            }
+                        }
+                    }
+                    ui.add_space(10.0);
+                    let chats: Vec<(String, String, usize)> = self
+                        .chats
+                        .iter()
+                        .rev()
+                        .map(|c| {
+                            (
+                                c.id.clone(),
+                                c.title.clone(),
+                                c.messages
+                                    .iter()
+                                    .filter(|m| {
+                                        m.role == ChatRole::User
+                                            && m.status != OrderStatus::Done
+                                    })
+                                    .count(),
+                            )
+                        })
+                        .collect();
+                    if chats.is_empty() {
+                        ui.label(muted_text("No chats yet."));
+                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("chat_list")
+                        .max_height(460.0)
+                        .show(ui, |ui| {
+                            for (id, title, pending) in chats {
+                                let selected = self.active_chat.as_deref() == Some(id.as_str());
+                                let label = if pending > 0 {
+                                    format!("{title}  ({pending})")
+                                } else {
+                                    title
+                                };
+                                let button = egui::Button::new(
+                                    egui::RichText::new(label).size(14.0).color(if selected {
+                                        CARD
+                                    } else {
+                                        INK
+                                    }),
+                                )
+                                .fill(if selected { ACCENT } else { CARD })
+                                .stroke(egui::Stroke::new(1.0, BORDER))
+                                .corner_radius(10.0);
+                                ui.horizontal(|ui| {
+                                    if ui.add(button).clicked() {
+                                        self.active_chat = Some(id.clone());
+                                    }
+                                    if quiet_button(ui, ph::TRASH).clicked() {
+                                        self.confirm_delete_chat = Some(id.clone());
+                                    }
+                                });
+                                ui.add_space(4.0);
+                            }
+                        });
+                    if let Some(id) = self.confirm_delete_chat.clone() {
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("Delete this chat?").color(AMBER),
+                        );
+                        ui.horizontal(|ui| {
+                            if secondary_button(ui, "Yes, delete").clicked() {
+                                match delete_chat(&self.config_path, &id) {
+                                    Ok(()) => {
+                                        if self.active_chat.as_deref() == Some(id.as_str()) {
+                                            self.active_chat = None;
+                                        }
+                                        self.message = Some(("Chat deleted.".into(), false));
+                                    }
+                                    Err(e) => {
+                                        self.message =
+                                            Some((format!("Could not delete: {e:#}"), true));
+                                    }
+                                }
+                                self.confirm_delete_chat = None;
+                                self.last_chats_read =
+                                    Instant::now() - Duration::from_secs(10);
+                                self.refresh_chats();
+                            }
+                            if quiet_button(ui, "Cancel").clicked() {
+                                self.confirm_delete_chat = None;
+                            }
+                        });
+                    }
+                });
+            ui.add_space(14.0);
+
+            // Conversation + composer
+            ui.vertical(|ui| {
+                ui.set_width((ui.available_width() - 270.0).max(340.0));
+                let active = self
+                    .active_chat
+                    .as_ref()
+                    .and_then(|id| self.chats.iter().find(|c| &c.id == id).cloned());
+                egui::Frame::new()
+                    .fill(CARD)
+                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .corner_radius(16.0)
+                    .inner_margin(egui::Margin::same(18))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("chat_messages")
+                            .max_height(430.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                match &active {
+                                    None => {
+                                        ui.label(muted_text(
+                                            "Start a new chat and tell your Muse what to do, for example: “Create a project called MiJuego and a README”.",
+                                        ));
+                                    }
+                                    Some(chat) if chat.messages.is_empty() => {
+                                        ui.label(muted_text(
+                                            "No messages yet. Write your first order below.",
+                                        ));
+                                    }
+                                    Some(chat) => {
+                                        for message in &chat.messages {
+                                            let (who, glyph, color) = match message.role {
+                                                ChatRole::User => ("You", ph::USER, ACCENT),
+                                                ChatRole::Muse => {
+                                                    ("Your Muse", ph::SPARKLE, GREEN)
+                                                }
+                                            };
+                                            ui.horizontal(|ui| {
+                                                icon_label(ui, glyph, 16.0, color);
+                                                ui.label(
+                                                    egui::RichText::new(who)
+                                                        .size(13.5)
+                                                        .strong()
+                                                        .color(color),
+                                                );
+                                                if message.role == ChatRole::User {
+                                                    let (label, chip_color) = match message.status
+                                                    {
+                                                        OrderStatus::Pending => {
+                                                            ("Pending", AMBER)
+                                                        }
+                                                        OrderStatus::InProgress => {
+                                                            ("In progress", ACCENT)
+                                                        }
+                                                        OrderStatus::Done => ("Done", GREEN),
+                                                    };
+                                                    ui.label(
+                                                        egui::RichText::new(label)
+                                                            .size(12.0)
+                                                            .color(chip_color),
+                                                    );
+                                                }
+                                            });
+                                            ui.label(body(&message.text));
+                                            ui.add_space(12.0);
+                                        }
+                                    }
+                                }
+                            });
+                    });
+                ui.add_space(12.0);
+                // Composer: the chat box.
+                egui::Frame::new()
+                    .fill(CARD)
+                    .stroke(egui::Stroke::new(1.0, BORDER))
+                    .corner_radius(16.0)
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        let edit = ui.add(
+                            egui::TextEdit::multiline(&mut self.chat_input)
+                                .hint_text("Tell your Muse what to do…  (Ctrl+Enter to send)")
+                                .desired_rows(3)
+                                .desired_width(f32::INFINITY),
+                        );
+                        let send_shortcut = edit.has_focus()
+                            && ui.input(|i| {
+                                i.modifiers.command && i.key_pressed(egui::Key::Enter)
+                            });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label(muted_text(
+                                "Orders wait here until your Muse reads them.",
+                            ));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if primary_button(
+                                        ui,
+                                        &format!("{}  Send", ph::PAPER_PLANE_RIGHT),
+                                    )
+                                    .clicked()
+                                        || send_shortcut
+                                    {
+                                        self.send_chat_message();
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+        });
+        self.message_line(ui);
+    }
+
     fn projects_page(&mut self, ui: &mut egui::Ui) {
         ui.label(serif("Projects", 28.0));
         ui.add_space(6.0);
@@ -1521,9 +1867,7 @@ impl App {
             let root_clone = root.clone();
             card(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::hover());
-                    draw_icon(ui.painter(), rect, Icon::Folder, ACCENT);
+                    icon_label(ui, ph::FOLDER, 22.0, ACCENT);
                     let name = root
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
@@ -1580,8 +1924,66 @@ impl App {
         }
 
         card(ui, |ui| {
-            card_title(ui, "Add a project");
-            if primary_button(ui, "Choose folder").clicked() {
+            card_title(ui, "New project");
+            ui.label(muted_text(
+                "Create a fresh folder for a new project and authorize it in one step.",
+            ));
+            ui.add_space(10.0);
+            if secondary_button(
+                ui,
+                &format!("{}  Choose where to create it", ph::FOLDER_PLUS),
+            )
+            .clicked()
+            {
+                if let Some(parent) = rfd::FileDialog::new().pick_folder() {
+                    self.new_project_parent = Some(parent);
+                }
+            }
+            if let Some(parent) = self.new_project_parent.clone() {
+                ui.add_space(10.0);
+                ui.label(muted_text(&format!("Inside: {}", parent.display())));
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_project_name)
+                            .hint_text("Project name, e.g. MiJuego")
+                            .desired_width(300.0),
+                    );
+                    if primary_button(ui, &format!("{}  Create project", ph::PLUS)).clicked() {
+                        let name = self.new_project_name.trim().to_string();
+                        if name.is_empty()
+                            || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+                        {
+                            self.message =
+                                Some(("Give the project a plain folder name.".into(), true));
+                        } else {
+                            let target = parent.join(&name);
+                            match std::fs::create_dir_all(&target) {
+                                Ok(()) => {
+                                    self.new_project_parent = None;
+                                    self.new_project_name.clear();
+                                    self.add_folder(&target.display().to_string());
+                                    if let Ok(root) = std::fs::canonicalize(&target) {
+                                        self.open_project(root);
+                                    }
+                                }
+                                Err(e) => {
+                                    self.message =
+                                        Some((format!("Could not create project: {e}"), true));
+                                }
+                            }
+                        }
+                    }
+                    if quiet_button(ui, "Cancel").clicked() {
+                        self.new_project_parent = None;
+                    }
+                });
+            }
+        });
+
+        card(ui, |ui| {
+            card_title(ui, "Add an existing project");
+            if primary_button(ui, &format!("{}  Choose folder", ph::FOLDER_OPEN)).clicked() {
                 self.pick_folder();
             }
             ui.add_space(14.0);
@@ -1636,12 +2038,45 @@ impl App {
                             self.expanded_dirs.insert(path.clone());
                         }
                     }
-                    ui.label(body(&name));
+                    let selected = self.selected_path.as_ref() == Some(&path);
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(format!(
+                                    "{}  {name}",
+                                    if expanded {
+                                        ph::FOLDER_OPEN
+                                    } else {
+                                        ph::FOLDER
+                                    }
+                                ))
+                                .size(14.0)
+                                .color(if selected {
+                                    ACCENT
+                                } else {
+                                    INK
+                                }),
+                            )
+                            .fill(if selected {
+                                ACCENT_SOFT
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            })
+                            .corner_radius(8.0),
+                        )
+                        .clicked()
+                    {
+                        self.selected_path = Some(path.clone());
+                    }
                 } else if ui
                     .add(
-                        egui::Button::new(egui::RichText::new(&name).size(14.0).color(INK))
-                            .fill(egui::Color32::TRANSPARENT)
-                            .corner_radius(8.0),
+                        egui::Button::new(
+                            egui::RichText::new(format!("{}  {name}", ph::FILE_TEXT))
+                                .size(14.0)
+                                .color(INK),
+                        )
+                        .fill(egui::Color32::TRANSPARENT)
+                        .corner_radius(8.0),
                     )
                     .clicked()
                 {
@@ -1698,10 +2133,85 @@ impl App {
                     .hint_text("Search text in project")
                     .desired_width(240.0),
             );
-            if secondary_button(ui, "Search").clicked() && !self.text_search.is_empty() {
+            if secondary_button(ui, &format!("{}  Search", ph::MAGNIFYING_GLASS)).clicked()
+                && !self.text_search.is_empty()
+            {
                 self.text_results = search_text_local(&project, &self.text_search);
             }
         });
+        // File actions: create, rename, delete (to the app trash).
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            let base_dir = self
+                .selected_path
+                .clone()
+                .filter(|p| p.is_dir())
+                .or_else(|| {
+                    self.selected_path
+                        .as_ref()
+                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                })
+                .unwrap_or_else(|| project.clone());
+            if secondary_button(ui, &format!("{}  New file", ph::FILE_PLUS)).clicked() {
+                self.file_action = Some(FileAction::NewFile(base_dir.clone()));
+                self.file_action_name.clear();
+            }
+            if secondary_button(ui, &format!("{}  New folder", ph::FOLDER_PLUS)).clicked() {
+                self.file_action = Some(FileAction::NewFolder(base_dir.clone()));
+                self.file_action_name.clear();
+            }
+            if let Some(selected) = self.selected_path.clone() {
+                if selected != project {
+                    if secondary_button(ui, &format!("{}  Rename", ph::PENCIL_SIMPLE)).clicked() {
+                        self.file_action_name = selected
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default();
+                        self.file_action = Some(FileAction::Rename(selected.clone()));
+                    }
+                    if secondary_button(ui, &format!("{}  Delete", ph::TRASH)).clicked() {
+                        self.confirm_delete_path = Some(selected.clone());
+                    }
+                }
+            }
+        });
+        if let Some(action) = self.file_action.clone() {
+            ui.add_space(8.0);
+            let (label, dir) = match &action {
+                FileAction::NewFile(dir) => ("New file name:", dir.clone()),
+                FileAction::NewFolder(dir) => ("New folder name:", dir.clone()),
+                FileAction::Rename(path) => (
+                    "Rename to:",
+                    path.parent().map(|d| d.to_path_buf()).unwrap_or_default(),
+                ),
+            };
+            ui.horizontal(|ui| {
+                ui.label(muted_text(&format!("{label}  (in {})", dir.display())));
+                ui.add(egui::TextEdit::singleline(&mut self.file_action_name).desired_width(260.0));
+                if primary_button(ui, &format!("{}  Done", ph::CHECK)).clicked() {
+                    self.apply_file_action(action.clone());
+                }
+                if quiet_button(ui, "Cancel").clicked() {
+                    self.file_action = None;
+                }
+            });
+        }
+        if let Some(target) = self.confirm_delete_path.clone() {
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(format!("Move {} to the app trash?", target.display()))
+                        .color(AMBER),
+                );
+                if secondary_button(ui, "Yes, move to trash").clicked() {
+                    self.delete_to_trash(target);
+                    self.confirm_delete_path = None;
+                }
+                if quiet_button(ui, "Cancel").clicked() {
+                    self.confirm_delete_path = None;
+                }
+            });
+        }
         if !self.text_results.is_empty() {
             ui.add_space(8.0);
             let results = self.text_results.clone();
@@ -1828,7 +2338,8 @@ impl App {
                             .show(ui, &mut file.content, &syntax);
                     }
                     ui.add_space(8.0);
-                    if primary_button(ui, "Save (Ctrl+S)").clicked() {
+                    if primary_button(ui, &format!("{}  Save (Ctrl+S)", ph::FLOPPY_DISK)).clicked()
+                    {
                         self.save_active_file();
                     }
                 }
@@ -1868,6 +2379,7 @@ impl App {
                         ProposalKind::Write => "Write",
                         ProposalKind::Edit => "Edit",
                         ProposalKind::Delete => "Delete",
+                        ProposalKind::Command => "Run command",
                     };
                     ui.label(
                         egui::RichText::new(format!("{kind_label} — {}", proposal.summary))
@@ -1877,6 +2389,24 @@ impl App {
                     );
                 });
                 ui.label(muted_text(&proposal.path.display().to_string()));
+                if proposal.kind == ProposalKind::Command {
+                    if let Some(command) = &proposal.command {
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            icon_label(ui, ph::TERMINAL_WINDOW, 18.0, ACCENT);
+                            ui.label(
+                                egui::RichText::new(command)
+                                    .monospace()
+                                    .size(14.0)
+                                    .strong()
+                                    .color(INK),
+                            );
+                        });
+                        ui.label(muted_text(
+                            "Runs on this PC in the folder above, with a timeout. Output is captured and recorded.",
+                        ));
+                    }
+                }
                 ui.add_space(10.0);
                 egui::Frame::new()
                     .fill(BG)
@@ -1907,7 +2437,7 @@ impl App {
                     });
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
-                    if primary_button(ui, "Approve").clicked() {
+                    if primary_button(ui, &format!("{}  Approve", ph::CHECK)).clicked() {
                         match approve_proposal(&self.config, &self.config_path, &proposal.id) {
                             Ok(_) => {
                                 self.message =
@@ -1920,7 +2450,7 @@ impl App {
                         self.last_proposals_read = Instant::now() - Duration::from_secs(10);
                         self.refresh_proposals();
                     }
-                    if secondary_button(ui, "Deny").clicked() {
+                    if secondary_button(ui, &format!("{}  Deny", ph::X)).clicked() {
                         match reject_proposal(&self.config, &self.config_path, &proposal.id) {
                             Ok(_) => {
                                 self.message =
@@ -1939,6 +2469,7 @@ impl App {
                             ProposalKind::Write => "write",
                             ProposalKind::Edit => "edit",
                             ProposalKind::Delete => "delete",
+                            ProposalKind::Command => "command",
                         };
                         let root = self
                             .config
@@ -2002,7 +2533,14 @@ impl App {
                         ui.label(egui::RichText::new(label).size(13.5).color(color));
                         ui.label(body(&item.summary));
                         ui.label(muted_text(&item.path.display().to_string()));
-                        if item.status == ProposalStatus::Applied {
+                        if item.kind == ProposalKind::Command {
+                            if let Some(code) = item.exit_code {
+                                ui.label(muted_text(&format!("exit {code}")));
+                            }
+                        }
+                        if item.status == ProposalStatus::Applied
+                            && item.kind != ProposalKind::Command
+                        {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -2251,6 +2789,7 @@ impl eframe::App for App {
         self.poll_tailscale();
         self.refresh_activity();
         self.refresh_proposals();
+        self.refresh_chats();
         self.poll_update();
         ui.ctx().request_repaint_after(Duration::from_millis(500));
 
@@ -2290,21 +2829,31 @@ impl eframe::App for App {
                 });
                 ui.add_space(26.0);
                 let pending = self.pending_count();
+                let orders = self.pending_orders();
                 for (page, icon, label) in [
-                    (Page::Status, Icon::Home, "Home".to_string()),
-                    (Page::Folders, Icon::Folder, "Projects".to_string()),
-                    (Page::Editor, Icon::Activity, "Editor".to_string()),
+                    (Page::Status, ph::HOUSE, "Home".to_string()),
+                    (
+                        Page::Chat,
+                        ph::CHAT_CIRCLE_TEXT,
+                        if orders > 0 {
+                            format!("Chat ({orders})")
+                        } else {
+                            "Chat".to_string()
+                        },
+                    ),
+                    (Page::Folders, ph::FOLDERS, "Projects".to_string()),
+                    (Page::Editor, ph::CODE, "Editor".to_string()),
                     (
                         Page::Approvals,
-                        Icon::Check,
+                        ph::CHECK_CIRCLE,
                         if pending > 0 {
                             format!("Approvals ({pending})")
                         } else {
                             "Approvals".to_string()
                         },
                     ),
-                    (Page::Activity, Icon::Activity, "Activity".to_string()),
-                    (Page::Settings, Icon::Settings, "Settings".to_string()),
+                    (Page::Activity, ph::PULSE, "Activity".to_string()),
+                    (Page::Settings, ph::GEAR, "Settings".to_string()),
                 ] {
                     if nav_item(ui, icon, &label, self.page == page) {
                         self.page = page;
@@ -2353,10 +2902,9 @@ impl eframe::App for App {
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.set_max_width(if self.page == Page::Editor {
-                        1400.0
-                    } else {
-                        780.0
+                    ui.set_max_width(match self.page {
+                        Page::Editor | Page::Chat => 1400.0,
+                        _ => 780.0,
                     });
                     // Update banner: visible, never silent.
                     if let Some(version) = self.update_available.clone() {
@@ -2407,6 +2955,7 @@ impl eframe::App for App {
                     }
                     match self.page {
                         Page::Status => self.status_page(ui),
+                        Page::Chat => self.chat_page(ui),
                         Page::Folders => self.projects_page(ui),
                         Page::Editor => self.editor_page(ui),
                         Page::Approvals => self.approvals_page(ui),
@@ -2487,7 +3036,7 @@ fn syntax_for(path: &Path) -> egui_code_editor::Syntax {
     }
 }
 
-fn nav_item(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> bool {
+fn nav_item(ui: &mut egui::Ui, glyph: &str, label: &str, selected: bool) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
     let painter = ui.painter();
@@ -2497,11 +3046,13 @@ fn nav_item(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool) -> bool 
         painter.rect_filled(rect, 10.0, egui::Color32::from_rgb(0xE7, 0xE3, 0xD7));
     }
     let color = if selected { INK } else { MUTED };
-    let icon_rect = egui::Rect::from_center_size(
+    painter.text(
         egui::pos2(rect.left() + 22.0, rect.center().y),
-        egui::vec2(19.0, 19.0),
+        egui::Align2::CENTER_CENTER,
+        glyph,
+        egui::FontId::proportional(19.0),
+        color,
     );
-    draw_icon(painter, icon_rect, icon, color);
     painter.text(
         egui::pos2(rect.left() + 44.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
@@ -2548,6 +3099,7 @@ fn install_fonts(ctx: &egui::Context) {
     fonts
         .families
         .insert(egui::FontFamily::Name("serif".into()), serif_family);
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     ctx.set_fonts(fonts);
 }
 

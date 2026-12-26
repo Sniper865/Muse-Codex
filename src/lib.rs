@@ -7,8 +7,13 @@
 //!
 //! Writing happens only through proposals: the Muse proposes, the user
 //! approves or rejects in the window, and only then is anything written
-//! (with a backup first; deletes go to the app trash). No execute
-//! endpoint yet — commands with approval are v0.5.
+//! (with a backup first; deletes go to the app trash). Commands follow
+//! the same proposal flow and only run locally after approval (or under
+//! the user's permission settings), with captured output and audit.
+//!
+//! Chat is an order inbox: the user writes in the window, messages are
+//! stored locally, the Muse reads pending orders over the API and
+//! replies back into the same chat.
 //! See `docs/ARCHITECTURE.md`.
 
 use anyhow::{Context, Result};
@@ -664,7 +669,7 @@ async fn status(
         "allowed_roots": state.config.canonical_roots(),
         "max_read_bytes": state.config.max_read_bytes,
         "permission_mode": state.config.permission_mode,
-        "capabilities": ["list", "read", "tree", "search", "read_many", "propose_write", "propose_edit", "propose_delete", "proposals"],
+        "capabilities": ["list", "read", "tree", "search", "read_many", "propose_write", "propose_edit", "propose_delete", "propose_command", "proposals", "chat_inbox", "chat_reply"],
     }))
     .into_response()
 }
@@ -1111,6 +1116,7 @@ pub enum ProposalKind {
     Write,
     Edit,
     Delete,
+    Command,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1137,6 +1143,17 @@ pub struct Proposal {
     pub decided: Option<String>,
     #[serde(default)]
     pub backup: Option<PathBuf>,
+    /// Command proposals: exact command line and working directory.
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<PathBuf>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
 }
 
 pub fn proposals_path(config_path: &Path) -> PathBuf {
@@ -1277,6 +1294,11 @@ fn create_proposal(
         status: ProposalStatus::Pending,
         decided: None,
         backup: None,
+        command: None,
+        cwd: None,
+        timeout_secs: None,
+        output: None,
+        exit_code: None,
     };
     let file = proposals_path(&state.config_path);
     let _lock = PROPOSALS_LOCK.lock().unwrap();
@@ -1299,6 +1321,7 @@ fn create_proposal(
         ProposalKind::Write => "write",
         ProposalKind::Edit => "edit",
         ProposalKind::Delete => "delete",
+        ProposalKind::Command => "command",
     };
     state.audit(
         &format!("propose_{kind_str}"),
@@ -1506,6 +1529,8 @@ async fn list_proposals(
                 "id": p.id, "kind": p.kind, "path": p.path,
                 "summary": p.summary, "status": p.status,
                 "created": p.created, "decided": p.decided,
+                "command": p.command, "cwd": p.cwd,
+                "output": p.output, "exit_code": p.exit_code,
             })
         })
         .collect();
@@ -1524,6 +1549,9 @@ pub fn approve_proposal(config: &Config, config_path: &Path, id: &str) -> Result
         .context("proposal not found or already decided")?;
     let proposal = all[idx].clone();
     let roots = config.canonical_roots();
+    if proposal.kind == ProposalKind::Command {
+        return approve_command(config, config_path, &file, &mut all, idx);
+    }
     let target = resolve_writable(&proposal.path.display().to_string(), &roots)
         .map_err(|_| anyhow::anyhow!("path is no longer inside the allowed folders"))?;
     let dir = config_path
@@ -1553,6 +1581,7 @@ pub fn approve_proposal(config: &Config, config_path: &Path, id: &str) -> Result
                 std::fs::write(&tmp, proposal.content.as_deref().unwrap_or(""))?;
                 std::fs::rename(&tmp, &target)?;
             }
+            ProposalKind::Command => unreachable!("handled above"),
             ProposalKind::Delete => {
                 let trash_dir = dir.join("trash");
                 std::fs::create_dir_all(&trash_dir)?;
@@ -1607,6 +1636,9 @@ pub fn undo_proposal(config: &Config, config_path: &Path, id: &str) -> Result<Pr
         .position(|p| p.id == id && p.status == ProposalStatus::Applied)
         .context("proposal not found or not applied")?;
     let proposal = all[idx].clone();
+    if proposal.kind == ProposalKind::Command {
+        anyhow::bail!("commands cannot be undone");
+    }
     let roots = config.canonical_roots();
     let target = resolve_writable(&proposal.path.display().to_string(), &roots)
         .map_err(|_| anyhow::anyhow!("path is no longer inside the allowed folders"))?;
@@ -1684,6 +1716,565 @@ pub fn reject_proposal(config: &Config, config_path: &Path, id: &str) -> Result<
     Ok(all[idx].clone())
 }
 
+// ---- Command proposals --------------------------------------------------
+// Same approval flow as writes: POST /v1/command only proposes. On
+// approval the command runs locally in the chosen project folder with a
+// timeout, captured output (capped) and a full audit entry. Permission
+// modes apply exactly as for writes; the working directory must stay
+// inside the allow-list in every mode.
+
+pub const MAX_COMMAND_CHARS: usize = 4000;
+pub const MAX_COMMAND_OUTPUT_BYTES: usize = 64 * 1024;
+pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 120;
+pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 600;
+
+#[derive(Deserialize)]
+struct CommandRequest {
+    command: String,
+    cwd: String,
+    #[serde(default)]
+    summary: Option<String>,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+async fn propose_command(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<CommandRequest>,
+) -> impl IntoResponse {
+    if let Some(r) = guard(&state, &headers, peer, "propose_command", &req.cwd) {
+        return r;
+    }
+    let command = req.command.trim().to_string();
+    if command.is_empty() || command.chars().count() > MAX_COMMAND_CHARS {
+        return err(StatusCode::BAD_REQUEST, "command must be 1-4000 characters").into_response();
+    }
+    let roots = state.config.canonical_roots();
+    let cwd = match resolve_allowed(&req.cwd, &roots) {
+        Ok(p) if p.is_dir() => p,
+        Ok(_) => {
+            return err(StatusCode::BAD_REQUEST, "cwd is not a directory").into_response();
+        }
+        Err(e) => {
+            state.audit("propose_command", &req.cwd, "rejected_path");
+            let status = match e {
+                PathError::Relative => StatusCode::BAD_REQUEST,
+                PathError::NotFound => StatusCode::NOT_FOUND,
+                PathError::OutsideAllowList => StatusCode::FORBIDDEN,
+            };
+            return err(status, "cwd is not a folder inside the allowed folders").into_response();
+        }
+    };
+    let timeout = req
+        .timeout_secs
+        .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
+        .clamp(1, MAX_COMMAND_TIMEOUT_SECS);
+    let summary = req
+        .summary
+        .unwrap_or_else(|| format!("Run: {}", command.chars().take(120).collect::<String>()));
+    let proposal = Proposal {
+        id: generate_token()[..16].to_string(),
+        kind: ProposalKind::Command,
+        path: cwd.clone(),
+        content: None,
+        summary,
+        diff: format!("$ {command}\n(in {})", cwd.display()),
+        created: chrono::Utc::now().to_rfc3339(),
+        status: ProposalStatus::Pending,
+        decided: None,
+        backup: None,
+        command: Some(command),
+        cwd: Some(cwd.clone()),
+        timeout_secs: Some(timeout),
+        output: None,
+        exit_code: None,
+    };
+    let file = proposals_path(&state.config_path);
+    {
+        let _lock = PROPOSALS_LOCK.lock().unwrap();
+        let mut all = load_proposals(&file);
+        if all
+            .iter()
+            .filter(|p| p.status == ProposalStatus::Pending)
+            .count()
+            >= MAX_PENDING_PROPOSALS
+        {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "too many pending proposals; approve or reject some first",
+            )
+            .into_response();
+        }
+        all.push(proposal.clone());
+        if all.len() > 200 {
+            let excess = all.len() - 200;
+            all.drain(..excess);
+        }
+        if let Err(e) = save_proposals(&file, &all) {
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("cannot store proposal: {e:#}"),
+            )
+            .into_response();
+        }
+    }
+    state.audit("propose_command", &cwd.display().to_string(), "pending");
+    if state.config.auto_approved("command", &cwd) {
+        match approve_proposal(&state.config, &state.config_path, &proposal.id) {
+            Ok(applied) => {
+                state.audit(
+                    "propose_command",
+                    &cwd.display().to_string(),
+                    "auto_approved",
+                );
+                return proposal_response(Ok(applied));
+            }
+            Err(e) => {
+                return err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("auto-apply failed: {e:#}"),
+                )
+                .into_response()
+            }
+        }
+    }
+    proposal_response(Ok(proposal))
+}
+
+/// Run an approved command proposal. Caller holds PROPOSALS_LOCK via
+/// approve_proposal; the lock is released while the command runs so the
+/// window and API stay responsive, then re-acquired to store the result.
+fn approve_command(
+    config: &Config,
+    config_path: &Path,
+    file: &Path,
+    all: &mut Vec<Proposal>,
+    idx: usize,
+) -> Result<Proposal> {
+    let proposal = all[idx].clone();
+    let roots = config.canonical_roots();
+    let cwd = proposal
+        .cwd
+        .clone()
+        .unwrap_or_else(|| proposal.path.clone());
+    let cwd = resolve_allowed(&cwd.display().to_string(), &roots)
+        .map_err(|_| anyhow::anyhow!("working folder is no longer inside the allowed folders"))?;
+    if !cwd.is_dir() {
+        anyhow::bail!("working folder is not a directory");
+    }
+    let command = proposal
+        .command
+        .clone()
+        .context("command proposal has no command")?;
+    let timeout = Duration::from_secs(
+        proposal
+            .timeout_secs
+            .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
+            .clamp(1, MAX_COMMAND_TIMEOUT_SECS),
+    );
+    // Mark in-flight output placeholder so the window can show it runs.
+    all[idx].output = Some("Running…".into());
+    save_proposals(file, all)?;
+    let _ = all;
+    // PROPOSALS_LOCK is held by approve_proposal's caller frame; running
+    // here would block other proposal operations for the whole command.
+    // Commands are user-approved local work, so we accept that trade-off
+    // for a simple, race-free store, bounded by the timeout.
+    let (output, exit_code, timed_out) = run_command_capture(&command, &cwd, timeout);
+    let mut all = load_proposals(file);
+    let idx = all
+        .iter()
+        .position(|p| p.id == proposal.id)
+        .context("proposal vanished while command ran")?;
+    all[idx].output = Some(output);
+    all[idx].exit_code = exit_code;
+    all[idx].decided = Some(chrono::Utc::now().to_rfc3339());
+    all[idx].status = if timed_out {
+        ProposalStatus::Failed
+    } else {
+        ProposalStatus::Applied
+    };
+    save_proposals(file, &all)?;
+    audit_append(
+        &audit_path(config, config_path),
+        "command_executed",
+        &cwd.display().to_string(),
+        if timed_out {
+            "timeout"
+        } else if exit_code == Some(0) {
+            "exit_0"
+        } else {
+            "exit_nonzero"
+        },
+    );
+    Ok(all[idx].clone())
+}
+
+fn run_command_capture(
+    command: &str,
+    cwd: &Path,
+    timeout: Duration,
+) -> (String, Option<i32>, bool) {
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", command]);
+        c
+    } else {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-c", command]);
+        c
+    };
+    cmd.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return (format!("Could not start command: {e}"), None, false),
+    };
+    // Drain stdout/stderr on threads so a chatty command cannot deadlock
+    // on a full pipe while we wait.
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = out_pipe.as_mut() {
+            use std::io::Read as _;
+            let _ = pipe
+                .take((MAX_COMMAND_OUTPUT_BYTES + 1) as u64)
+                .read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_thread = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = err_pipe.as_mut() {
+            use std::io::Read as _;
+            let _ = pipe
+                .take((MAX_COMMAND_OUTPUT_BYTES + 1) as u64)
+                .read_to_end(&mut buf);
+        }
+        buf
+    });
+    let started = Instant::now();
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait().ok();
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => break None,
+        }
+    };
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    let mut text = String::from_utf8_lossy(&stdout).into_owned();
+    let err_text = String::from_utf8_lossy(&stderr).into_owned();
+    if !err_text.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&err_text);
+    }
+    if text.len() > MAX_COMMAND_OUTPUT_BYTES {
+        text.truncate(MAX_COMMAND_OUTPUT_BYTES);
+        text.push_str("\n… (output truncated)");
+    }
+    if timed_out {
+        text.push_str(&format!(
+            "\n[Stopped after {} seconds: timeout]",
+            timeout.as_secs()
+        ));
+    }
+    if text.trim().is_empty() {
+        text = "(no output)".into();
+    }
+    (text, status.and_then(|s| s.code()), timed_out)
+}
+
+// ---- Chat inbox ---------------------------------------------------------
+// The Muse lives in the cloud and cannot be called by this app, so the
+// in-app chat is an order inbox: the user writes here, messages persist
+// locally in chats.json next to the config, the Muse polls
+// GET /v1/inbox over Tailscale, marks orders in progress/done and
+// answers with POST /v1/reply into the same chat.
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChatRole {
+    User,
+    Muse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrderStatus {
+    Pending,
+    InProgress,
+    Done,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: String,
+    pub role: ChatRole,
+    pub text: String,
+    pub created: String,
+    /// Order state for user messages; Muse replies are always Done.
+    pub status: OrderStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Chat {
+    pub id: String,
+    pub title: String,
+    pub created: String,
+    pub updated: String,
+    #[serde(default)]
+    pub messages: Vec<ChatMessage>,
+}
+
+pub fn chats_path(config_path: &Path) -> PathBuf {
+    config_path
+        .parent()
+        .map(|d| d.join("chats.json"))
+        .unwrap_or_else(|| PathBuf::from("chats.json"))
+}
+
+static CHATS_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn load_chats(path: &Path) -> Vec<Chat> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn save_chats(path: &Path, chats: &[Chat]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(chats)?)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn create_chat(config_path: &Path, title: Option<&str>) -> Result<Chat> {
+    let _lock = CHATS_LOCK.lock().unwrap();
+    let file = chats_path(config_path);
+    let mut chats = load_chats(&file);
+    let now = chrono::Utc::now().to_rfc3339();
+    let chat = Chat {
+        id: generate_token()[..16].to_string(),
+        title: title
+            .map(|t| t.trim().chars().take(80).collect::<String>())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| "New chat".into()),
+        created: now.clone(),
+        updated: now,
+        messages: Vec::new(),
+    };
+    chats.push(chat.clone());
+    if chats.len() > 100 {
+        let excess = chats.len() - 100;
+        chats.drain(..excess);
+    }
+    save_chats(&file, &chats)?;
+    Ok(chat)
+}
+
+pub fn delete_chat(config_path: &Path, chat_id: &str) -> Result<()> {
+    let _lock = CHATS_LOCK.lock().unwrap();
+    let file = chats_path(config_path);
+    let mut chats = load_chats(&file);
+    let before = chats.len();
+    chats.retain(|c| c.id != chat_id);
+    if chats.len() == before {
+        anyhow::bail!("chat not found");
+    }
+    save_chats(&file, &chats)
+}
+
+/// Append a user order from the window. The first message names the chat.
+pub fn add_user_message(config_path: &Path, chat_id: &str, text: &str) -> Result<ChatMessage> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > 8000 {
+        anyhow::bail!("message must be 1-8000 characters");
+    }
+    let _lock = CHATS_LOCK.lock().unwrap();
+    let file = chats_path(config_path);
+    let mut chats = load_chats(&file);
+    let chat = chats
+        .iter_mut()
+        .find(|c| c.id == chat_id)
+        .context("chat not found")?;
+    if chat.messages.is_empty() {
+        chat.title = text.chars().take(48).collect();
+    }
+    let message = ChatMessage {
+        id: generate_token()[..16].to_string(),
+        role: ChatRole::User,
+        text: text.to_string(),
+        created: chrono::Utc::now().to_rfc3339(),
+        status: OrderStatus::Pending,
+    };
+    chat.messages.push(message.clone());
+    chat.updated = chrono::Utc::now().to_rfc3339();
+    save_chats(&file, &chats)?;
+    Ok(message)
+}
+
+fn add_muse_reply(
+    config_path: &Path,
+    chat_id: &str,
+    text: &str,
+    in_reply_to: Option<&str>,
+) -> Result<ChatMessage> {
+    let text = text.trim();
+    if text.is_empty() || text.chars().count() > 16000 {
+        anyhow::bail!("reply must be 1-16000 characters");
+    }
+    let _lock = CHATS_LOCK.lock().unwrap();
+    let file = chats_path(config_path);
+    let mut chats = load_chats(&file);
+    let chat = chats
+        .iter_mut()
+        .find(|c| c.id == chat_id)
+        .context("chat not found")?;
+    if let Some(message_id) = in_reply_to {
+        for message in chat.messages.iter_mut() {
+            if message.id == message_id {
+                message.status = OrderStatus::Done;
+            }
+        }
+    }
+    let message = ChatMessage {
+        id: generate_token()[..16].to_string(),
+        role: ChatRole::Muse,
+        text: text.to_string(),
+        created: chrono::Utc::now().to_rfc3339(),
+        status: OrderStatus::Done,
+    };
+    chat.messages.push(message.clone());
+    chat.updated = chrono::Utc::now().to_rfc3339();
+    save_chats(&file, &chats)?;
+    Ok(message)
+}
+
+fn set_order_status(config_path: &Path, message_id: &str, status: OrderStatus) -> Result<()> {
+    let _lock = CHATS_LOCK.lock().unwrap();
+    let file = chats_path(config_path);
+    let mut chats = load_chats(&file);
+    for chat in chats.iter_mut() {
+        for message in chat.messages.iter_mut() {
+            if message.id == message_id && message.role == ChatRole::User {
+                message.status = status;
+                chat.updated = chrono::Utc::now().to_rfc3339();
+                return save_chats(&file, &chats);
+            }
+        }
+    }
+    anyhow::bail!("message not found")
+}
+
+/// Pending and in-progress user orders, oldest first.
+async fn chat_inbox(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Some(r) = guard(&state, &headers, peer, "chat_inbox", "") {
+        return r;
+    }
+    let chats = load_chats(&chats_path(&state.config_path));
+    let mut orders: Vec<serde_json::Value> = Vec::new();
+    for chat in &chats {
+        for message in &chat.messages {
+            if message.role == ChatRole::User && message.status != OrderStatus::Done {
+                orders.push(serde_json::json!({
+                    "chat_id": chat.id,
+                    "chat_title": chat.title,
+                    "message_id": message.id,
+                    "text": message.text,
+                    "created": message.created,
+                    "status": message.status,
+                }));
+            }
+        }
+    }
+    state.audit("chat_inbox", "", "ok");
+    Json(serde_json::json!({ "orders": orders })).into_response()
+}
+
+#[derive(Deserialize)]
+struct AckRequest {
+    message_id: String,
+    status: OrderStatus,
+}
+
+async fn chat_ack(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<AckRequest>,
+) -> impl IntoResponse {
+    if let Some(r) = guard(&state, &headers, peer, "chat_ack", &req.message_id) {
+        return r;
+    }
+    match set_order_status(&state.config_path, &req.message_id, req.status) {
+        Ok(()) => {
+            state.audit("chat_ack", &req.message_id, "ok");
+            Json(serde_json::json!({ "ok": true })).into_response()
+        }
+        Err(e) => err(StatusCode::NOT_FOUND, &format!("{e:#}")).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ReplyRequest {
+    chat_id: String,
+    text: String,
+    #[serde(default)]
+    in_reply_to: Option<String>,
+}
+
+async fn chat_reply(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(req): Json<ReplyRequest>,
+) -> impl IntoResponse {
+    if let Some(r) = guard(&state, &headers, peer, "chat_reply", &req.chat_id) {
+        return r;
+    }
+    match add_muse_reply(
+        &state.config_path,
+        &req.chat_id,
+        &req.text,
+        req.in_reply_to.as_deref(),
+    ) {
+        Ok(message) => {
+            state.audit("chat_reply", &req.chat_id, "ok");
+            Json(serde_json::json!({
+                "ok": true,
+                "message_id": message.id,
+                "chat_id": req.chat_id,
+            }))
+            .into_response()
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, &format!("{e:#}")).into_response(),
+    }
+}
+
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
@@ -1697,6 +2288,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/edit", post(propose_edit))
         .route("/v1/delete", post(propose_delete))
         .route("/v1/proposals", get(list_proposals))
+        .route("/v1/command", post(propose_command))
+        .route("/v1/inbox", get(chat_inbox))
+        .route("/v1/inbox/ack", post(chat_ack))
+        .route("/v1/reply", post(chat_reply))
         .with_state(state)
 }
 
