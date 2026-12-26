@@ -118,12 +118,22 @@ Each phase keeps the human as the approver in the window.
   backups/trash/audit live in `%AppData%\MuseCodex`, outside the install
   folder, with automatic migration from the portable layout.
 
-### v0.5 — commands with approval
+### v0.5 — chat inbox, commands, better icons (shipped)
 
-- `POST /v1/exec` creates a *pending command* with working directory,
-  arguments and a plain-language explanation from Muse.
-- The same permission system governs it: ask / always-allow rules for
-  command patterns / full approval, chosen by the user.
-- Output is streamed back, capped, and recorded in the audit log.
-- Commands run with the user's normal privileges, inside authorized
-  folders by default, with a timeout and a kill button in the window.
+- Chat is an order inbox: the window stores chats in `chats.json` next
+  to the config; the Muse polls `GET /v1/inbox` for pending orders,
+  marks them in progress/done (`POST /v1/inbox/ack`) and answers into
+  the same chat (`POST /v1/reply`). The app never calls the cloud; the
+  Muse pulls, over Tailscale, with token, pause and audit like
+  everything else.
+- `POST /v1/command` creates a *pending command* proposal with the exact
+  command line and working directory, shown in Approvals. The same
+  permission system governs it: ask / always-allow rules for the
+  `command` kind in that project / full approval.
+- On approval it runs locally (`cmd /C` on Windows) inside an
+  allow-listed folder — in every mode — with a timeout (default 120 s,
+  max 600 s), stdout+stderr captured and capped at 64 KiB, exit code
+  and output stored in the change history and audited. Commands run
+  with the user's normal privileges and cannot be undone.
+- Projects and files can be created, renamed and deleted (to the app
+  trash) from the window; icons are Phosphor via egui-phosphor.
