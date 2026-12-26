@@ -1,18 +1,23 @@
-mod tui;
+// GUI subsystem on Windows: double-clicking opens the window with no
+// console behind it. When subcommands are used from a terminal we
+// re-attach to the parent console so their output is still visible.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod gui;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use musebridge::{default_config_path, ensure_config, load_shared_state, state_path_for, Config};
+use musecodex::{default_config_path, ensure_config, load_shared_state, state_path_for, Config};
 use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
-    name = "musebridge",
+    name = "musecodex",
     version,
     about = "Secure read-only bridge so your personal Muse can reach folders on your own PC over your private Tailscale network."
 )]
 struct Cli {
-    /// Path to the config file (default: musebridge.toml next to the executable)
+    /// Path to the config file (default: musecodex.toml next to the executable)
     #[arg(long, global = true)]
     config: Option<PathBuf>,
     #[command(subcommand)]
@@ -29,8 +34,8 @@ enum Command {
     },
     /// Start the HTTP server (read-only)
     Serve,
-    /// Open the terminal UI (status, activity, pause/resume)
-    Tui,
+    /// Open the desktop GUI (same as running with no arguments)
+    Gui,
     /// Print configuration status without starting anything
     Status,
 }
@@ -45,14 +50,14 @@ fn cmd_init(config_path: &std::path::Path, force: bool) -> Result<()> {
     let cfg = Config::new_default();
     cfg.save(config_path)?;
     println!("Created {}", config_path.display());
-    println!("Just open musebridge with no arguments: setup happens in the interface.");
+    println!("Just open musecodex with no arguments: setup happens in the interface.");
     Ok(())
 }
 
 fn cmd_status(config_path: &std::path::Path) -> Result<()> {
     let config = Config::load(config_path)?;
     let shared = load_shared_state(&state_path_for(config_path));
-    println!("musebridge {}", env!("CARGO_PKG_VERSION"));
+    println!("musecodex {}", env!("CARGO_PKG_VERSION"));
     println!("config:        {}", config_path.display());
     println!("bind:          {}", config.bind);
     println!("paused:        {}", config.paused || shared.paused);
@@ -70,27 +75,39 @@ fn cmd_status(config_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn attach_parent_console() {
+    // ATTACH_PARENT_PROCESS = -1. Ignore failure (e.g. double-click).
+    unsafe {
+        let _ = windows_sys::Win32::System::Console::AttachConsole(u32::MAX);
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(windows)]
+    if std::env::args().len() > 1 {
+        attach_parent_console();
+    }
     let cli = Cli::parse();
     let config_path = cli.config.clone().unwrap_or_else(default_config_path);
     match cli.command {
         // Double-clicking the executable: create the config next to it on
-        // first run, then open the interface. The server auto-starts from
-        // the TUI once a folder is authorized. No terminal commands needed.
+        // first run, then open the GUI. The server auto-starts once a
+        // folder is authorized. No terminal commands needed.
         None => {
             let (config, first_run) = ensure_config(&config_path)?;
-            tui::run(config, config_path, first_run)
+            gui::run(config, config_path, first_run)
         }
         Some(Command::Init { force }) => cmd_init(&config_path, force),
         Some(Command::Status) => cmd_status(&config_path),
         Some(Command::Serve) => {
             let config = Config::load(&config_path)?;
-            musebridge::serve(config, &config_path).await
+            musecodex::serve(config, &config_path).await
         }
-        Some(Command::Tui) => {
+        Some(Command::Gui) => {
             let (config, first_run) = ensure_config(&config_path)?;
-            tui::run(config, config_path, first_run)
+            gui::run(config, config_path, first_run)
         }
     }
 }
