@@ -41,7 +41,15 @@ There is no public webhook into a personal Muse, so the app cannot
 push orders to it; instead `GET /v1/inbox/wait` long-polls for up to
 25 seconds and answers the moment an order lands, so a Muse that is
 watching reacts in seconds, and one that checks on a schedule (for
-example every minute) still picks orders up on its next check,
+example every minute) still picks orders up on its next check.
+Optionally, **Settings → "Avisar a tu Muse por correo"** makes the
+app email your Muse's own address (e.g. `name@muse.ai`) the moment
+you send an order, so it wakes up and checks the inbox right away.
+It sends through your own mailbox over SMTP with TLS only (STARTTLS
+587 or implicit TLS 465) using an app password that stays in your
+local config and is only sent to your SMTP server; the order text
+itself is not emailed, only the chat title. Send from an address you
+verified with your Muse so the wake-up counts as your request,
 marks them In progress / Done, does the work under your permission
 settings, and answers back into the same chat (`POST /v1/reply`). You
 can keep several chats, create new ones and delete old ones; replies and
@@ -177,7 +185,7 @@ curl -H "Authorization: Bearer <your-token>" \
   "http://127.0.0.1:8765/v1/list?path=/home/you/Documents"
 ```
 
-## API (v0.6.3)
+## API (v0.6.4)
 
 | Endpoint | Auth | Description |
 |---|---|---|
@@ -254,7 +262,13 @@ así que la página **Chat** es un buzón de órdenes. Escribes en la app
 en tu PC como pendiente, tu Muse lo lee por Tailscale, lo marca en
 curso/hecho, hace el trabajo según tus permisos y responde en el mismo
 chat. Puedes crear chats nuevos, borrarlos y ver el estado de cada
-orden.
+orden. Opcionalmente, en **Ajustes → «Avisar a tu Muse por correo»**
+la app manda un correo breve a la dirección de tu Muse
+(`nombre@muse.ai`) al enviar una orden, para que revise la bandeja
+al momento en vez de esperar a su revisión programada. Sale de tu
+propio correo por SMTP solo con TLS (STARTTLS 587 o TLS 465) y una
+contraseña de aplicación que se guarda solo en tu PC; el texto de la
+orden no se manda, solo el título del chat.
 
 Instalación y actualizaciones: descarga **`MuseCodex-win-Setup.exe`** de
 Releases y ejecútalo; instala por usuario en `%LocalAppData%\MuseCodex`,

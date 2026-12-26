@@ -17,3 +17,16 @@ auto_connect = true       # Connect over Tailscale automatically on open (after 
 start_with_windows = false
 start_minimized = false   # Open minimized to the taskbar when starting with Windows
 theme = "dark"            # "dark" (Claude-style) or "light" (warm cream)
+
+# Optional email wake-up (v0.6.4): email your Muse when you send an
+# order so it checks the inbox right away. Configure it in Settings;
+# the app password stays in this local file and is only sent over TLS
+# to your SMTP server. Ports: 587 STARTTLS or 465 implicit TLS only.
+[email_notify]
+enabled = false
+muse_email = ""           # e.g. "name@muse.ai"
+smtp_host = ""            # e.g. "smtp.gmail.com"
+smtp_port = 587
+smtp_username = ""        # usually your email address
+smtp_password = ""        # app password, not your account password
+from_email = ""           # your sending address

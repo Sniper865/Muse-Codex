@@ -1,6 +1,6 @@
 [package]
 name = "musecodex"
-version = "0.6.3"
+version = "0.6.4"
 edition = "2021"
 description = "A small, secure bridge with editor, projects and write-with-approval that lets your personal Muse reach folders on your own PC over your private Tailscale network."
 license = "MIT"
@@ -21,6 +21,7 @@ egui-phosphor = "0.15"
 velopack = "1.2"
 eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
 if-addrs = "0.14"
+lettre = { version = "0.11.26", default-features = false, features = ["smtp-transport", "builder", "hostname", "rustls-tls"] }
 rand = "0.9"
 rfd = "0.18"
 serde = { version = "1", features = ["derive"] }
