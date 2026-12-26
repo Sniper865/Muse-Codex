@@ -52,12 +52,14 @@ only folders reachable are the ones you listed.
 ## Components
 
 - GUI (default, no arguments) — native egui/eframe window: home/connection
-  status, authorized folders, activity (what your Muse has read) and
-  settings. It manages the server lifecycle in-process and writes a small
+  status, projects, built-in editor (syntax highlighting, tabs, Ctrl+S),
+  approvals with visual diffs and change history with undo, live activity
+  and settings (including permission modes and always-allow rules). It manages the server lifecycle in-process and writes a small
   shared state file (`musecodex.state.json`) that the server checks on every
   request, so pausing is instant and needs no restart.
-- `serve` — axum HTTP JSON API on tokio. Read-only endpoints only,
-  including local batch work: `GET /v1/tree` (summarized folder tree with
+- `serve` — axum HTTP JSON API on tokio. Read endpoints plus write
+  proposals (`POST /v1/write|edit|delete`, `GET /v1/proposals`) gated by
+  the permission system below, and local batch work: `GET /v1/tree` (summarized folder tree with
   sizes and dates), `GET /v1/search` (literal text search done locally)
   and `POST /v1/read-many` (up to 50 files per request). All capped,
   allow-listed and audited like the single-file endpoints. Directory
@@ -97,24 +99,31 @@ who can already read the config file.
 The vision: your personal Muse, exactly as it is, with hands on your PC.
 Each phase keeps the human as the approver in the window.
 
-### v0.4 — writing with approval
+### v0.4 — editor, projects, permissions, installer (shipped)
 
-Writes will not be a simple endpoint flip. Planned design:
-
-- `POST /v1/write` creates a *pending change* instead of writing directly.
-- The GUI shows a diff and requires explicit approval before anything
-  touches disk; optional auto-approve only for narrowly scoped folders the
-  user opts into.
-- Before applying, Muse Codex copies the original to a backup folder with
-  a timestamp, so every change is undoable.
-- Deletes move files to a Muse Codex trash folder, never unlink directly.
+- `POST /v1/write|edit|delete` creates a *proposal* with a line diff in
+  `proposals.json` next to the config; it never writes directly.
+- Permission modes, global and per project: **ask every time** (approve /
+  deny / always-allow-this in the window), **always-allow rules** (that
+  kind of action in that project applies without asking; revocable in
+  Settings), and **full approval** (automatic, permanent red indicator
+  and Pause always visible). Every mode keeps the allow-list, automatic
+  backup before writing, trash for deletes, full audit and Pause; full
+  approval never jumps the allow-list.
+- Applied changes are undoable from the change history (restore backup /
+  trash). Denied proposals write nothing and are audited.
+- Distribution: Velopack `MuseCodex-win-Setup.exe` (per-user, no UAC),
+  delta updates from GitHub Releases, in-app update banner that only
+  downloads/restarts on the user's button. Config/token/proposals/
+  backups/trash/audit live in `%AppData%\MuseCodex`, outside the install
+  folder, with automatic migration from the portable layout.
 
 ### v0.5 — commands with approval
 
 - `POST /v1/exec` creates a *pending command* with working directory,
   arguments and a plain-language explanation from Muse.
-- The GUI shows the exact command and requires approval per command;
-  optional allow-listed command patterns the user opts into.
+- The same permission system governs it: ask / always-allow rules for
+  command patterns / full approval, chosen by the user.
 - Output is streamed back, capped, and recorded in the audit log.
 - Commands run with the user's normal privileges, inside authorized
   folders by default, with a timeout and a kill button in the window.
