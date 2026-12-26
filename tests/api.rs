@@ -178,3 +178,125 @@ async fn symlink_escaping_allowlist_rejected() {
         StatusCode::FORBIDDEN
     );
 }
+
+async fn get_json(app: axum::Router, uri: &str) -> (StatusCode, serde_json::Value) {
+    let mut request = Request::builder()
+        .uri(uri)
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
+    let response = app.oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+fn batch_fixture() -> Fixture {
+    let fx = fixture();
+    let sub = fx.root.join("src");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("main.txt"), "fn main() {}\n// Hola Muse\n").unwrap();
+    std::fs::write(sub.join("util.txt"), "nothing here\n").unwrap();
+    fx
+}
+
+#[tokio::test]
+async fn tree_summarizes_folder_in_one_request() {
+    let fx = batch_fixture();
+    let (status, body) = get_json(
+        app(&fx, false, 1024),
+        &format!("/v1/tree?path={}&depth=3", enc(&fx.root)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let entries = body["entries"].as_array().unwrap();
+    let names: Vec<&str> = entries.iter().filter_map(|e| e["name"].as_str()).collect();
+    assert!(names.contains(&"src"));
+    assert!(names.contains(&"main.txt"));
+    assert!(entries.iter().all(|e| e["modified"].is_number()));
+    assert_eq!(body["truncated"], false);
+    // Outside the allow-list is still refused.
+    let (status, _) = get_json(
+        app(&fx, false, 1024),
+        &format!("/v1/tree?path={}", enc(&fx.outside)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn search_finds_text_locally() {
+    let fx = batch_fixture();
+    let (status, body) = get_json(
+        app(&fx, false, 1024),
+        &format!("/v1/search?path={}&q=hola%20muse", enc(&fx.root)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let matches = body["matches"].as_array().unwrap();
+    // hello.txt ("hola muse") and src/main.txt ("Hola Muse", case-insensitive).
+    assert_eq!(matches.len(), 2);
+    assert!(matches.iter().any(|m| m["line"] == 2));
+    // Case-sensitive narrows it to the exact one.
+    let (_, body) = get_json(
+        app(&fx, false, 1024),
+        &format!(
+            "/v1/search?path={}&q=Hola%20Muse&case_sensitive=true",
+            enc(&fx.root)
+        ),
+    )
+    .await;
+    assert_eq!(body["matches"].as_array().unwrap().len(), 1);
+    // No token, no search.
+    assert_eq!(
+        get(
+            app(&fx, false, 1024),
+            &format!("/v1/search?path={}&q=hola", enc(&fx.root)),
+            None
+        )
+        .await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn read_many_batches_and_isolates_failures() {
+    let fx = batch_fixture();
+    let payload = serde_json::json!({
+        "paths": [
+            enc(&fx.root.join("hello.txt")),
+            enc(&fx.root.join("src/main.txt")),
+            enc(&fx.outside.join("secret.txt")),
+            enc(&fx.root.join("big.txt")),
+        ]
+    });
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/v1/read-many")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Body::from(payload.to_string()))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo("127.0.0.1:5000".parse::<SocketAddr>().unwrap()));
+    let response = app(&fx, false, 1024).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let results = body["results"].as_array().unwrap();
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0]["ok"], true);
+    assert_eq!(results[0]["content"], "hola muse");
+    assert_eq!(results[1]["ok"], true);
+    // Outside allow-list and oversized fail per-file, not the request.
+    assert_eq!(results[2]["ok"], false);
+    assert_eq!(results[3]["ok"], false);
+}
