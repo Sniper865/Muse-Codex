@@ -1,9 +1,0 @@
-# MuseBridge configuration example.
-# You normally never edit this by hand: just open musebridge.exe and the
-# interface creates musebridge.toml next to the app and guides the setup.
-bind = "127.0.0.1:8765"   # For Tailscale: this machine's 100.x address. Never 0.0.0.0.
-token = "replace-with-a-long-random-token"
-allowed_roots = []        # Absolute paths only, e.g. ["C:\\Users\\you\\Documents"]
-max_read_bytes = 1048576
-paused = false
-audit_log = "musebridge-audit.jsonl"
