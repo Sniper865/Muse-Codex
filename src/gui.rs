@@ -191,9 +191,8 @@ fn quiet_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
-/// One clean sidebar row (kept for the layout regression test;
-/// navigation lives in the top tabs since v0.6.5).
-#[cfg(test)]
+/// One clean sidebar navigation row, like Claude: all navigation
+/// lives in the sidebar (Dani's ask), no top tabs.
 fn side_row(ui: &mut egui::Ui, glyph: &str, label: &str, selected: bool) -> bool {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
@@ -219,26 +218,6 @@ fn side_row(ui: &mut egui::Ui, glyph: &str, label: &str, selected: bool) -> bool
         color,
     );
     response.clicked()
-}
-
-/// Top navigation tab: the active one is an orange pill, like
-/// the pro desktop apps Dani pointed at (own styling, no assets).
-fn top_tab(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
-    let button = egui::Button::new(egui::RichText::new(label).size(13.5).strong().color(
-        if selected {
-            pal().on_accent
-        } else {
-            pal().muted
-        },
-    ))
-    .fill(if selected {
-        pal().accent
-    } else {
-        egui::Color32::TRANSPARENT
-    })
-    .corner_radius(16.0)
-    .min_size(egui::vec2(0.0, 32.0));
-    ui.add(button).clicked()
 }
 
 /// One chat row: title + a quiet "…" menu button, both inside the
@@ -342,39 +321,38 @@ fn icon_label(ui: &mut egui::Ui, glyph: &str, size: f32, color: egui::Color32) {
     ui.label(icon(glyph, size, color));
 }
 
-/// Muse Codex's own mark: a soft circular asterisk — eight
-/// rounded petals around a warm centre, drawn with the egui
-/// painter. It replaces the harsh terracotta X Dani called ugly;
-/// it copies neither Claude's nor Meta's logo.
+/// Brand mark in the style Dani asked for: a smooth Meta-like
+/// loop (lemniscate ribbon) drawn with the egui painter in a blue
+/// gradient. It evokes Meta's loop without copying the official
+/// asset.
 fn draw_mark(painter: &egui::Painter, center: egui::Pos2, radius: f32) {
-    let accent = pal().accent;
-    let soft = egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150);
-    // Faint halo so the mark sits gently on either theme.
-    painter.circle_filled(center, radius * 1.18, pal().accent_soft);
-    for i in 0..8 {
-        let angle = i as f32 * std::f32::consts::TAU / 8.0 - std::f32::consts::FRAC_PI_2;
-        let dir = egui::vec2(angle.cos(), angle.sin());
-        let side = egui::vec2(-dir.y, dir.x);
-        let inner = center + dir * radius * 0.30;
-        let outer = center + dir * radius * 0.96;
-        let width = radius * 0.20;
-        // Rounded petal: a tapered quad capped with circles.
-        let points = vec![
-            inner + side * width * 0.55,
-            outer + side * width,
-            outer - side * width,
-            inner - side * width * 0.55,
-        ];
-        let color = if i % 2 == 0 { accent } else { soft };
-        painter.add(egui::Shape::convex_polygon(
-            points,
-            color,
-            egui::Stroke::NONE,
-        ));
-        painter.circle_filled(outer, width, color);
+    let steps = 72;
+    let width = radius * 0.40;
+    let point = |t: f32| {
+        // Gerono lemniscate: x = cos t, y = sin t * cos t.
+        egui::pos2(
+            center.x + t.cos() * radius * 1.05,
+            center.y + t.sin() * t.cos() * radius * 1.15,
+        )
+    };
+    let color = |t: f32| {
+        // Blue gradient around the loop, Meta-like.
+        let k = (t / std::f32::consts::TAU).fract();
+        let (a, b) = if k < 0.5 {
+            ((0u8, 130u8, 251u8), (0u8, 198u8, 255u8))
+        } else {
+            ((0u8, 198u8, 255u8), (0u8, 130u8, 251u8))
+        };
+        let f = if k < 0.5 { k * 2.0 } else { (k - 0.5) * 2.0 };
+        let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * f) as u8;
+        egui::Color32::from_rgb(mix(a.0, b.0), mix(a.1, b.1), mix(a.2, b.2))
+    };
+    for i in 0..steps {
+        let t0 = i as f32 / steps as f32 * std::f32::consts::TAU;
+        let t1 = (i + 1) as f32 / steps as f32 * std::f32::consts::TAU;
+        painter.line_segment([point(t0), point(t1)], egui::Stroke::new(width, color(t0)));
+        painter.circle_filled(point(t0), width / 2.0, color(t0));
     }
-    painter.circle_filled(center, radius * 0.30, accent);
-    painter.circle_filled(center, radius * 0.13, pal().on_accent);
 }
 
 fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
@@ -2456,26 +2434,41 @@ impl App {
                         .size(11.5)
                         .color(pal().muted),
                     );
-                    if let Some((chat_id, message_id)) = &waiting {
-                        let (chat_id, message_id) = (chat_id.clone(), message_id.clone());
-                        if quiet_button(ui, "Cancelar orden").clicked() {
-                            self.cancel_waiting_order(&chat_id, &message_id);
-                        }
-                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let send = ui.add_enabled(
-                            waiting.is_none(),
-                            egui::Button::new(
-                                egui::RichText::new(ph::ARROW_UP)
-                                    .size(16.0)
-                                    .color(pal().on_accent),
-                            )
-                            .fill(pal().accent)
-                            .corner_radius(16.0)
-                            .min_size(egui::vec2(32.0, 32.0)),
-                        );
-                        if send.clicked() || send_shortcut {
-                            self.send_chat_message();
+                        if let Some((chat_id, message_id)) = &waiting {
+                            // Dani's ask: while waiting, the send
+                            // button itself becomes an orange stop
+                            // on the same side; pressing it cancels
+                            // the order. No separate cancel button.
+                            let (rect, stop) = ui
+                                .allocate_exact_size(egui::vec2(32.0, 32.0), egui::Sense::click());
+                            let painter = ui.painter();
+                            painter.circle_filled(rect.center(), 16.0, pal().accent);
+                            let square =
+                                egui::Rect::from_center_size(rect.center(), egui::vec2(11.0, 11.0));
+                            painter.rect_filled(square, 2.5, pal().on_accent);
+                            if stop
+                                .on_hover_text("Cancelar orden")
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                let (chat_id, message_id) = (chat_id.clone(), message_id.clone());
+                                self.cancel_waiting_order(&chat_id, &message_id);
+                            }
+                        } else {
+                            let send = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new(ph::ARROW_UP)
+                                        .size(16.0)
+                                        .color(pal().on_accent),
+                                )
+                                .fill(pal().accent)
+                                .corner_radius(16.0)
+                                .min_size(egui::vec2(32.0, 32.0)),
+                            );
+                            if send.clicked() || send_shortcut {
+                                self.send_chat_message();
+                            }
                         }
                     });
                 });
@@ -4030,7 +4023,7 @@ impl eframe::App for App {
                     .add_sized(
                         [ui.available_width() - 4.0, 36.0],
                         egui::Button::new(
-                            egui::RichText::new("＋  Nuevo chat")
+                            egui::RichText::new(format!("{}  Nuevo chat", ph::PLUS))
                                 .size(14.0)
                                 .strong()
                                 .color(pal().on_accent),
@@ -4053,7 +4046,27 @@ impl eframe::App for App {
                 {
                     self.page = Page::Chat;
                 }
-                ui.add_space(2.0);
+                ui.add_space(10.0);
+                // All navigation in the sidebar, like Claude
+                // (Dani's ask): no top tabs.
+                let pending = self.pending_count();
+                let approvals = if pending > 0 {
+                    format!("Aprobaciones ({pending})")
+                } else {
+                    "Aprobaciones".to_string()
+                };
+                for (page, glyph, label) in [
+                    (Page::Folders, ph::FOLDER, "Proyectos".to_string()),
+                    (Page::Editor, ph::CODE, "Editor".to_string()),
+                    (Page::Approvals, ph::CHECK_CIRCLE, approvals),
+                    (Page::Activity, ph::PULSE, "Actividad".to_string()),
+                    (Page::Status, ph::HOUSE, "Inicio".to_string()),
+                    (Page::Settings, ph::GEAR, "Ajustes".to_string()),
+                ] {
+                    if side_row(ui, glyph, &label, self.page == page) {
+                        self.page = page;
+                    }
+                }
                 ui.add_space(16.0);
                 // Chats grouped like Claude: Fijados first, then one
                 // group per project folder, then the rest. Search
@@ -4189,31 +4202,6 @@ impl eframe::App for App {
                     .inner_margin(egui::Margin::symmetric(24, 16)),
             )
             .show(ui, |ui| {
-                // Top tabs, active one in an orange pill.
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    let pending = self.pending_count();
-                    let approvals = if pending > 0 {
-                        format!("Aprobaciones ({pending})")
-                    } else {
-                        "Aprobaciones".to_string()
-                    };
-                    let tabs: [(Page, String); 7] = [
-                        (Page::Chat, "Chat".into()),
-                        (Page::Folders, "Proyectos".into()),
-                        (Page::Editor, "Editor".into()),
-                        (Page::Approvals, approvals),
-                        (Page::Activity, "Actividad".into()),
-                        (Page::Status, "Inicio".into()),
-                        (Page::Settings, "Ajustes".into()),
-                    ];
-                    for (page, label) in tabs {
-                        if top_tab(ui, &label, self.page == page) {
-                            self.page = page;
-                        }
-                    }
-                });
-                ui.add_space(14.0);
                 // Slim banners, never cards.
                 if let Some(version) = self.update_available.clone() {
                     ui.horizontal(|ui| {
