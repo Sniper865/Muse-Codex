@@ -53,7 +53,15 @@ verified with your Muse so the wake-up counts as your request,
 marks them In progress / Done, does the work under your permission
 settings, and answers back into the same chat (`POST /v1/reply`). You
 can keep several chats, create new ones and delete old ones; replies and
-order states appear in the window as they arrive.
+order states appear in the window as they arrive. While an order is
+pending you can cancel it from the composer — a cancelled order leaves
+the inbox and is never executed. Each chat's "…" menu renames, pins,
+duplicates and exports it (Markdown) and moves it to a project group;
+the sidebar groups chats under Fijados, each project and Recientes,
+and search matches titles and message text. The bridge server is
+supervised: it never starts twice, Running means the port really
+bound, a watchdog repairs a dead bridge or serve handler, and a
+second launch of the app exits instead of fighting for the port.
 
 ## Install and updates
 
@@ -185,7 +193,7 @@ curl -H "Authorization: Bearer <your-token>" \
   "http://127.0.0.1:8765/v1/list?path=/home/you/Documents"
 ```
 
-## API (v0.6.4)
+## API (v0.6.5)
 
 | Endpoint | Auth | Description |
 |---|---|---|
@@ -262,7 +270,11 @@ así que la página **Chat** es un buzón de órdenes. Escribes en la app
 en tu PC como pendiente, tu Muse lo lee por Tailscale, lo marca en
 curso/hecho, hace el trabajo según tus permisos y responde en el mismo
 chat. Puedes crear chats nuevos, borrarlos y ver el estado de cada
-orden. Opcionalmente, en **Ajustes → «Avisar a tu Muse por correo»**
+orden; mientras espera respuesta puedes cancelarla y nunca se
+ejecutará. El menú «…» de cada chat lo renombra, fija, duplica,
+exporta en Markdown y lo mueve a un proyecto; la barra lateral agrupa
+por Fijados, proyecto y Recientes, y el buscador mira títulos y
+mensajes. Opcionalmente, en **Ajustes → «Avisar a tu Muse por correo»**
 la app manda un correo breve a la dirección de tu Muse
 (`nombre@muse.ai`) al enviar una orden, para que revise la bandeja
 al momento en vez de esperar a su revisión programada. Sale de tu

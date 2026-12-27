@@ -1,6 +1,6 @@
 [package]
 name = "musecodex"
-version = "0.6.4"
+version = "0.6.5"
 edition = "2021"
 description = "A small, secure bridge with editor, projects and write-with-approval that lets your personal Muse reach folders on your own PC over your private Tailscale network."
 license = "MIT"
@@ -38,4 +38,4 @@ strip = true
 panic = "abort"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }
