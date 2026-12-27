@@ -193,7 +193,7 @@ curl -H "Authorization: Bearer <your-token>" \
   "http://127.0.0.1:8765/v1/list?path=/home/you/Documents"
 ```
 
-## API (v0.6.5)
+## API (v0.6.6)
 
 | Endpoint | Auth | Description |
 |---|---|---|
