@@ -11,16 +11,17 @@ use anyhow::Result;
 use eframe::egui;
 use egui_phosphor::regular as ph;
 use musecodex::{
-    add_user_message, approve_proposal, audit_path, chats_path, create_chat, delete_chat,
-    load_chats, load_proposals, load_shared_state, proposals_path, reject_proposal,
-    save_shared_state, state_path_for, undo_proposal, AllowRule, Chat, ChatRole, Config,
-    OrderStatus, Proposal, ProposalKind, ProposalStatus, SharedState,
+    add_user_message, approve_proposal, audit_path, cancel_order, chats_path, create_chat,
+    delete_chat, duplicate_chat, export_chat_markdown, load_chats, load_proposals,
+    load_shared_state, proposals_path, reject_proposal, rename_chat, save_shared_state,
+    set_chat_pinned, set_chat_project, state_path_for, undo_proposal, AllowRule, Chat, ChatRole,
+    Config, OrderStatus, Proposal, ProposalKind, ProposalStatus, SharedState,
 };
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
@@ -52,17 +53,17 @@ const fn rgb(r: u8, g: u8, b: u8) -> egui::Color32 {
 }
 
 const DARK: Palette = Palette {
-    bg: rgb(0x26, 0x26, 0x24),
-    sidebar: rgb(0x1E, 0x1E, 0x1C),
-    card: rgb(0x30, 0x30, 0x2E),
-    border: rgb(0x3E, 0x3D, 0x3A),
-    ink: rgb(0xED, 0xEC, 0xE8),
-    muted: rgb(0xA8, 0xA2, 0x9A),
-    accent: rgb(0xD9, 0x77, 0x57),
-    accent_soft: rgb(0x3D, 0x2E, 0x28),
-    selected: rgb(0x3A, 0x39, 0x36),
-    hover: rgb(0x32, 0x31, 0x2E),
-    bubble: rgb(0x3A, 0x39, 0x36),
+    bg: rgb(0x11, 0x11, 0x11),
+    sidebar: rgb(0x16, 0x16, 0x16),
+    card: rgb(0x1C, 0x1C, 0x1C),
+    border: rgb(0x2B, 0x2B, 0x2B),
+    ink: rgb(0xF2, 0xF0, 0xEC),
+    muted: rgb(0x9C, 0x98, 0x92),
+    accent: rgb(0xE8, 0x6A, 0x2C),
+    accent_soft: rgb(0x33, 0x21, 0x16),
+    selected: rgb(0x2A, 0x2A, 0x2A),
+    hover: rgb(0x22, 0x22, 0x22),
+    bubble: rgb(0x2A, 0x2A, 0x2A),
     on_accent: rgb(0xFF, 0xFF, 0xFF),
     green: rgb(0x7F, 0xB8, 0x8A),
     amber: rgb(0xD9, 0xA4, 0x41),
@@ -76,7 +77,7 @@ const LIGHT: Palette = Palette {
     border: rgb(0xE6, 0xE2, 0xD6),
     ink: rgb(0x2B, 0x29, 0x24),
     muted: rgb(0x73, 0x6E, 0x62),
-    accent: rgb(0xC1, 0x5F, 0x3C),
+    accent: rgb(0xD9, 0x5D, 0x22),
     accent_soft: rgb(0xF5, 0xE8, 0xE1),
     selected: rgb(0xE9, 0xE5, 0xD8),
     hover: rgb(0xE7, 0xE3, 0xD7),
@@ -111,22 +112,21 @@ fn serif(text: &str, size: f32) -> egui::RichText {
 }
 
 fn body(text: &str) -> egui::RichText {
-    egui::RichText::new(text).size(14.0).color(pal().ink)
+    egui::RichText::new(text).size(14.5).color(pal().ink)
 }
 
 fn muted_text(text: &str) -> egui::RichText {
     egui::RichText::new(text).size(13.5).color(pal().muted)
 }
 
-/// A quiet section, not a giant card: thin border, small padding.
+/// A plain section on the clean black background: no card, no
+/// box (Dani: "No hacen falta las tarjetas"). Just content and
+/// breathing room, separated by a hairline.
 fn card(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    egui::Frame::new()
-        .fill(pal().card)
-        .stroke(egui::Stroke::new(1.0, pal().border))
-        .corner_radius(12.0)
-        .inner_margin(egui::Margin::same(16))
-        .show(ui, add);
-    ui.add_space(12.0);
+    add(ui);
+    ui.add_space(10.0);
+    ui.separator();
+    ui.add_space(16.0);
 }
 
 fn card_title(ui: &mut egui::Ui, text: &str) {
@@ -140,25 +140,35 @@ fn card_title(ui: &mut egui::Ui, text: &str) {
 }
 
 fn page_title(ui: &mut egui::Ui, text: &str) {
-    ui.label(serif(text, 22.0));
+    ui.label(serif(text, 25.0));
     ui.add_space(4.0);
 }
 
 fn primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add(
-        egui::Button::new(egui::RichText::new(label).size(14.0).color(pal().on_accent))
-            .fill(pal().accent)
-            .corner_radius(8.0)
-            .min_size(egui::vec2(0.0, 34.0)),
+        egui::Button::new(
+            egui::RichText::new(label)
+                .size(14.5)
+                .strong()
+                .color(pal().on_accent),
+        )
+        .fill(pal().accent)
+        .corner_radius(10.0)
+        .min_size(egui::vec2(0.0, 38.0)),
     )
 }
 
 fn big_primary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.add_sized(
-        [ui.available_width(), 40.0],
-        egui::Button::new(egui::RichText::new(label).size(15.0).color(pal().on_accent))
-            .fill(pal().accent)
-            .corner_radius(10.0),
+        [ui.available_width(), 46.0],
+        egui::Button::new(
+            egui::RichText::new(label)
+                .size(15.5)
+                .strong()
+                .color(pal().on_accent),
+        )
+        .fill(pal().accent)
+        .corner_radius(12.0),
     )
 }
 
@@ -167,8 +177,8 @@ fn secondary_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         egui::Button::new(egui::RichText::new(label).size(13.5).color(pal().ink))
             .fill(pal().card)
             .stroke(egui::Stroke::new(1.0, pal().border))
-            .corner_radius(8.0)
-            .min_size(egui::vec2(0.0, 32.0)),
+            .corner_radius(9.0)
+            .min_size(egui::vec2(0.0, 30.0)),
     )
 }
 
@@ -181,15 +191,17 @@ fn quiet_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     )
 }
 
-/// One clean sidebar row: small icon + label, soft highlight.
+/// One clean sidebar row (kept for the layout regression test;
+/// navigation lives in the top tabs since v0.6.5).
+#[cfg(test)]
 fn side_row(ui: &mut egui::Ui, glyph: &str, label: &str, selected: bool) -> bool {
     let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 32.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 30.0), egui::Sense::click());
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, 8.0, pal().selected);
+        painter.rect_filled(rect, 7.0, pal().selected);
     } else if response.hovered() {
-        painter.rect_filled(rect, 8.0, pal().hover);
+        painter.rect_filled(rect, 7.0, pal().hover);
     }
     let color = if selected { pal().ink } else { pal().muted };
     painter.text(
@@ -209,44 +221,79 @@ fn side_row(ui: &mut egui::Ui, glyph: &str, label: &str, selected: bool) -> bool
     response.clicked()
 }
 
-/// One Recientes row: title + trash, both inside the sidebar.
-/// Reserves room for the ScrollArea scrollbar (14 px) so nothing
-/// overflows the right edge (Dani's v0.6.2 screenshot: trash cut).
-/// Returns (row clicked, trash clicked, right edge of the trash).
-fn recent_row(ui: &mut egui::Ui, label: &str, selected: bool) -> (bool, bool, f32) {
+/// Top navigation tab: the active one is an orange pill, like
+/// the pro desktop apps Dani pointed at (own styling, no assets).
+fn top_tab(ui: &mut egui::Ui, label: &str, selected: bool) -> bool {
+    let button = egui::Button::new(egui::RichText::new(label).size(13.5).strong().color(
+        if selected {
+            pal().on_accent
+        } else {
+            pal().muted
+        },
+    ))
+    .fill(if selected {
+        pal().accent
+    } else {
+        egui::Color32::TRANSPARENT
+    })
+    .corner_radius(16.0)
+    .min_size(egui::vec2(0.0, 32.0));
+    ui.add(button).clicked()
+}
+
+/// One chat row: title + a quiet "…" menu button, both inside the
+/// sidebar. Reserves room for the ScrollArea scrollbar (14 px) so
+/// nothing overflows the right edge (Dani's v0.6.2 screenshot).
+/// Returns (row clicked, menu clicked, right edge of the button).
+fn recent_row(ui: &mut egui::Ui, label: &str, selected: bool, pinned: bool) -> (bool, bool, f32) {
     let mut clicked = false;
-    let mut trash_clicked = false;
+    let mut menu_clicked = false;
     let mut right_edge = ui.max_rect().right();
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        let width = (ui.available_width() - 14.0 - 32.0).max(40.0);
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let width = (ui.available_width() - 14.0 - 28.0).max(40.0);
         let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
+            ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
         let painter = ui.painter();
         if selected {
-            painter.rect_filled(rect, 8.0, pal().selected);
+            painter.rect_filled(rect, 7.0, pal().selected);
         } else if response.hovered() {
-            painter.rect_filled(rect, 8.0, pal().hover);
+            painter.rect_filled(rect, 7.0, pal().hover);
         }
-        let label = fit_label(ui, label, width - 20.0);
+        let mut text_x = rect.left() + 10.0;
+        if pinned {
+            painter.text(
+                egui::pos2(text_x + 5.0, rect.center().y),
+                egui::Align2::CENTER_CENTER,
+                ph::PUSH_PIN,
+                egui::FontId::proportional(11.0),
+                pal().accent,
+            );
+            text_x += 16.0;
+        }
+        let label = fit_label(ui, label, rect.right() - text_x - 6.0);
         painter.text(
-            egui::pos2(rect.left() + 10.0, rect.center().y),
+            egui::pos2(text_x, rect.center().y),
             egui::Align2::LEFT_CENTER,
             &label,
             egui::FontId::proportional(13.0),
             if selected { pal().ink } else { pal().muted },
         );
         clicked = response.clicked();
-        let trash = ui.add_sized(
-            [28.0, 30.0],
-            egui::Button::new(egui::RichText::new(ph::TRASH).size(13.5).color(pal().muted))
-                .fill(egui::Color32::TRANSPARENT)
-                .corner_radius(8.0),
+        let menu = ui.add_sized(
+            [26.0, 28.0],
+            egui::Button::new(
+                egui::RichText::new(ph::DOTS_THREE)
+                    .size(15.0)
+                    .color(pal().muted),
+            )
+            .fill(egui::Color32::TRANSPARENT)
+            .corner_radius(7.0),
         );
-        trash_clicked = trash.clicked();
-        right_edge = trash.rect.right();
+        menu_clicked = menu.clicked();
+        right_edge = menu.rect.right();
     });
-    (clicked, trash_clicked, right_edge)
+    (clicked, menu_clicked, right_edge)
 }
 
 fn truncate_label(text: &str, max: usize) -> String {
@@ -295,17 +342,39 @@ fn icon_label(ui: &mut egui::Ui, glyph: &str, size: f32, color: egui::Color32) {
     ui.label(icon(glyph, size, color));
 }
 
-/// Muse Codex's own mark: a warm four-point spark.
+/// Muse Codex's own mark: a soft circular asterisk — eight
+/// rounded petals around a warm centre, drawn with the egui
+/// painter. It replaces the harsh terracotta X Dani called ugly;
+/// it copies neither Claude's nor Meta's logo.
 fn draw_mark(painter: &egui::Painter, center: egui::Pos2, radius: f32) {
-    for i in 0..4 {
-        let a = i as f32 * std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_4;
-        let dir = egui::vec2(a.cos(), a.sin());
-        painter.line_segment(
-            [center - dir * radius * 0.25, center + dir * radius],
-            egui::Stroke::new(radius * 0.42, pal().accent),
-        );
+    let accent = pal().accent;
+    let soft = egui::Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 150);
+    // Faint halo so the mark sits gently on either theme.
+    painter.circle_filled(center, radius * 1.18, pal().accent_soft);
+    for i in 0..8 {
+        let angle = i as f32 * std::f32::consts::TAU / 8.0 - std::f32::consts::FRAC_PI_2;
+        let dir = egui::vec2(angle.cos(), angle.sin());
+        let side = egui::vec2(-dir.y, dir.x);
+        let inner = center + dir * radius * 0.30;
+        let outer = center + dir * radius * 0.96;
+        let width = radius * 0.20;
+        // Rounded petal: a tapered quad capped with circles.
+        let points = vec![
+            inner + side * width * 0.55,
+            outer + side * width,
+            outer - side * width,
+            inner - side * width * 0.55,
+        ];
+        let color = if i % 2 == 0 { accent } else { soft };
+        painter.add(egui::Shape::convex_polygon(
+            points,
+            color,
+            egui::Stroke::NONE,
+        ));
+        painter.circle_filled(outer, width, color);
     }
-    painter.circle_filled(center, radius * 0.22, pal().accent);
+    painter.circle_filled(center, radius * 0.30, accent);
+    painter.circle_filled(center, radius * 0.13, pal().on_accent);
 }
 
 fn status_dot(ui: &mut egui::Ui, color: egui::Color32) {
@@ -368,16 +437,214 @@ struct TunnelHandle {
     last_log: Option<String>,
 }
 
+#[derive(Clone, PartialEq)]
 enum ServerState {
     Stopped,
     Waiting,
+    /// Supervisor asked to start; Running only after bind succeeds.
+    Starting,
     Running,
     Failed(String),
 }
 
+/// Commands for the server supervisor thread, which owns the one
+/// HTTP server for the whole session. Before v0.6.5 every
+/// start_server() spawned a fresh thread and stop_server() did not
+/// wait, so opening the app (autostart + auto-connect) or
+/// regenerating the token started a second server that died on
+/// AddrInUse while the UI still said Conectado.
+enum ServerCommand {
+    /// (Re)start with this config; the supervisor stops the old
+    /// server and waits for it to release the port before binding.
+    Start(Box<Config>, PathBuf),
+    Stop,
+    Shutdown,
+}
+
+enum ServerEvent {
+    Running,
+    Stopped,
+    Failed(String),
+}
+
 struct ServerHandle {
-    stop: Option<tokio::sync::oneshot::Sender<()>>,
-    result: mpsc::Receiver<std::result::Result<(), String>>,
+    commands: mpsc::Sender<ServerCommand>,
+    events: mpsc::Receiver<ServerEvent>,
+    join: Option<std::thread::JoinHandle<()>>,
+    /// Fingerprint of the config the server is running (or starting)
+    /// with, so a start with identical config is a no-op instead of
+    /// a restart that drops the connection.
+    fingerprint: Option<String>,
+}
+
+/// Only the fields the HTTP server actually reads. Changing the
+/// theme or email settings must not restart the bridge; changing
+/// token, folders or permissions must.
+fn server_fingerprint(config: &Config) -> String {
+    serde_json::json!({
+        "bind": config.bind,
+        "token": config.token,
+        "allowed_roots": config.allowed_roots,
+        "max_read_bytes": config.max_read_bytes,
+        "paused": config.paused,
+        "audit_log": config.audit_log,
+        "permission_mode": config.permission_mode,
+        "always_allow": config.always_allow,
+        "project_permission_modes": config.project_permission_modes,
+    })
+    .to_string()
+}
+
+/// The supervisor: one thread, one tokio runtime, at most one
+/// server. A restart signals graceful shutdown, waits for the old
+/// server to finish (aborting it after a short grace, because a
+/// long-polling /v1/inbox/wait would otherwise hold the port for
+/// up to 25 s), then binds the new one, retrying briefly while the
+/// port is released. Running is reported only after bind succeeds.
+fn spawn_server_supervisor() -> ServerHandle {
+    let (commands, command_rx) = mpsc::channel::<ServerCommand>();
+    let (event_tx, events) = mpsc::channel::<ServerEvent>();
+    let join = std::thread::spawn(move || {
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt,
+            Err(e) => {
+                let _ = event_tx.send(ServerEvent::Failed(e.to_string()));
+                return;
+            }
+        };
+        rt.block_on(async move {
+            let mut current: Option<(
+                tokio::sync::oneshot::Sender<()>,
+                tokio::task::JoinHandle<anyhow::Result<()>>,
+            )> = None;
+            while let Ok(command) = command_rx.recv() {
+                match command {
+                    ServerCommand::Start(config, path) => {
+                        stop_current(&mut current).await;
+                        match bind_with_retry(*config, &path).await {
+                            Ok(bound) => {
+                                let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+                                let task = tokio::spawn(bound.run(async move {
+                                    let _ = stop_rx.await;
+                                }));
+                                current = Some((stop_tx, task));
+                                let _ = event_tx.send(ServerEvent::Running);
+                            }
+                            Err(e) => {
+                                let _ = event_tx.send(ServerEvent::Failed(format!("{e:#}")));
+                            }
+                        }
+                    }
+                    ServerCommand::Stop => {
+                        stop_current(&mut current).await;
+                        let _ = event_tx.send(ServerEvent::Stopped);
+                    }
+                    ServerCommand::Shutdown => {
+                        stop_current(&mut current).await;
+                        return;
+                    }
+                }
+            }
+            stop_current(&mut current).await;
+        });
+    });
+    ServerHandle {
+        commands,
+        events,
+        join: Some(join),
+        fingerprint: None,
+    }
+}
+
+async fn stop_current(
+    current: &mut Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::task::JoinHandle<anyhow::Result<()>>,
+    )>,
+) {
+    if let Some((stop, mut task)) = current.take() {
+        let _ = stop.send(());
+        // Graceful first; abort if a long-poll or slow request is
+        // holding the port, so the next bind is never blocked.
+        if tokio::time::timeout(Duration::from_secs(2), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+}
+
+async fn bind_with_retry(config: Config, path: &Path) -> anyhow::Result<musecodex::BoundServer> {
+    let mut last_error = None;
+    for attempt in 0..50 {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        match musecodex::bind_server(config.clone(), path).await {
+            Ok(bound) => return Ok(bound),
+            Err(e) if musecodex::is_addr_in_use(&e) => last_error = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_error.expect("retry loop ran"))
+}
+
+/// Shared with the watchdog thread: what should be alive right now.
+struct WatchdogShared {
+    /// A Tailscale connection is supposed to be up.
+    desired: AtomicBool,
+    local_port: AtomicU16,
+    https_port: AtomicU16,
+}
+
+enum WatchdogEvent {
+    /// /health stopped answering while connected.
+    ServerDead,
+    /// Our tailscale serve handler disappeared.
+    ServeDead,
+}
+
+/// Watchdog in its own thread (v0.6.5): while connected, probe the
+/// local /health every few seconds and the serve handler less
+/// often, and tell the GUI to repair whichever died, instead of
+/// sitting on a stale Conectado until Dani notices.
+fn spawn_watchdog(shared: Arc<WatchdogShared>) -> mpsc::Receiver<WatchdogEvent> {
+    let (tx, rx) = mpsc::channel::<WatchdogEvent>();
+    std::thread::spawn(move || {
+        let mut tick: u64 = 0;
+        loop {
+            std::thread::sleep(Duration::from_secs(5));
+            tick += 1;
+            if !shared.desired.load(Ordering::SeqCst) {
+                continue;
+            }
+            let local_port = shared.local_port.load(Ordering::SeqCst);
+            if local_port != 0 && !crate::tailscale::bridge_answers_once(local_port) {
+                // One retry: a restart in flight is not a death.
+                std::thread::sleep(Duration::from_secs(2));
+                if shared.desired.load(Ordering::SeqCst)
+                    && !crate::tailscale::bridge_answers_once(local_port)
+                    && tx.send(WatchdogEvent::ServerDead).is_err()
+                {
+                    return;
+                }
+                continue;
+            }
+            // Serve check every ~15 s; the CLI call is heavier.
+            if tick % 3 == 0 {
+                let https_port = shared.https_port.load(Ordering::SeqCst);
+                if https_port != 0
+                    && crate::tailscale::serve_is_ours(https_port, local_port) == Some(false)
+                    && tx.send(WatchdogEvent::ServeDead).is_err()
+                {
+                    return;
+                }
+            }
+        }
+    });
+    rx
 }
 
 pub struct App {
@@ -387,6 +654,8 @@ pub struct App {
     page: Page,
     server: Option<ServerHandle>,
     state: ServerState,
+    watchdog: Arc<WatchdogShared>,
+    watchdog_events: mpsc::Receiver<WatchdogEvent>,
     paused: bool,
     message: Option<(String, bool)>, // (text, is_error)
     folder_input: String,
@@ -428,12 +697,15 @@ pub struct App {
     composer_focused: bool,
     last_chats_read: Instant,
     confirm_delete_chat: Option<String>,
+    /// Chat whose "…" menu is open in the sidebar.
+    chat_menu: Option<String>,
+    /// Inline rename in progress: (chat_id, draft title).
+    renaming_chat: Option<(String, String)>,
     /// Force the history to the last message on next frame (after
     /// sending, and when a reply arrives).
     scroll_chat_bottom: bool,
     last_seen_chat: Option<(String, usize)>,
     chat_search: String,
-    show_chat_search: bool,
     applied_theme: String,
     // New project / file actions
     new_project_parent: Option<PathBuf>,
@@ -456,8 +728,22 @@ pub struct App {
 /// orders never run at once in the same chat.
 fn chat_waiting(chat: &Chat) -> bool {
     match chat.messages.last() {
-        Some(last) => last.role == ChatRole::User && last.status != OrderStatus::Done,
+        Some(last) => {
+            last.role == ChatRole::User
+                && matches!(last.status, OrderStatus::Pending | OrderStatus::InProgress)
+        }
         None => false,
+    }
+}
+
+/// The order the composer is waiting on, if any: (chat_id, message_id).
+fn waiting_order(chat: &Chat) -> Option<(String, String)> {
+    if chat_waiting(chat) {
+        chat.messages
+            .last()
+            .map(|m| (chat.id.clone(), m.id.clone()))
+    } else {
+        None
     }
 }
 
@@ -465,6 +751,12 @@ impl App {
     fn new(config: Config, config_path: PathBuf, first_run: bool, minimized: bool) -> Self {
         let paused = config.paused || load_shared_state(&state_path_for(&config_path)).paused;
         let (ts_tx, ts_events) = mpsc::channel::<TsEvent>();
+        let watchdog = Arc::new(WatchdogShared {
+            desired: AtomicBool::new(false),
+            local_port: AtomicU16::new(0),
+            https_port: AtomicU16::new(0),
+        });
+        let watchdog_events = spawn_watchdog(Arc::clone(&watchdog));
         let mut app = Self {
             config,
             config_path,
@@ -472,6 +764,8 @@ impl App {
             page: Page::Chat,
             server: None,
             state: ServerState::Stopped,
+            watchdog,
+            watchdog_events,
             paused,
             message: None,
             folder_input: String::new(),
@@ -510,10 +804,11 @@ impl App {
             composer_focused: false,
             last_chats_read: Instant::now() - Duration::from_secs(10),
             confirm_delete_chat: None,
+            chat_menu: None,
+            renaming_chat: None,
             scroll_chat_bottom: false,
             last_seen_chat: None,
             chat_search: String::new(),
-            show_chat_search: false,
             applied_theme: String::new(),
             new_project_parent: None,
             new_project_name: String::new(),
@@ -565,40 +860,54 @@ impl App {
     }
 
     fn start_server(&mut self) {
-        self.stop_server();
-        let config = self.config.clone();
-        let path = self.config_path.clone();
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let (result_tx, result_rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let rt = match tokio::runtime::Runtime::new() {
-                Ok(rt) => rt,
-                Err(e) => {
-                    let _ = result_tx.send(Err(e.to_string()));
-                    return;
-                }
-            };
-            let res = rt.block_on(musecodex::serve_with_shutdown(config, &path, async {
-                let _ = stop_rx.await;
-            }));
-            let _ = result_tx.send(res.map_err(|e| format!("{e:#}")));
-        });
-        self.server = Some(ServerHandle {
-            stop: Some(stop_tx),
-            result: result_rx,
-        });
-        self.state = ServerState::Running;
+        self.start_server_inner(false);
+    }
+
+    /// Start (or restart) through the supervisor. With the same
+    /// server config as the running one this is a no-op: opening
+    /// the app used to start the server twice (autostart, then
+    /// auto-connect) and the second start killed the connection.
+    fn start_server_inner(&mut self, force: bool) {
+        let fingerprint = server_fingerprint(&self.config);
+        if self.server.is_none() {
+            self.server = Some(spawn_server_supervisor());
+        }
+        let handle = self.server.as_mut().expect("supervisor just spawned");
+        if !force
+            && handle.fingerprint.as_deref() == Some(fingerprint.as_str())
+            && matches!(self.state, ServerState::Running | ServerState::Starting)
+        {
+            return;
+        }
+        handle.fingerprint = Some(fingerprint);
+        let _ = handle.commands.send(ServerCommand::Start(
+            Box::new(self.config.clone()),
+            self.config_path.clone(),
+        ));
+        // Not Running yet: only the supervisor's bind earns that.
+        self.state = ServerState::Starting;
     }
 
     fn stop_server(&mut self) {
-        if let Some(mut handle) = self.server.take() {
-            if let Some(stop) = handle.stop.take() {
-                let _ = stop.send(());
-            }
+        if let Some(handle) = &mut self.server {
+            handle.fingerprint = None;
+            let _ = handle.commands.send(ServerCommand::Stop);
         }
-        if matches!(self.state, ServerState::Running) {
+        if matches!(self.state, ServerState::Running | ServerState::Starting) {
             self.state = ServerState::Stopped;
         }
+    }
+
+    /// Exit path: stop the server and join the supervisor so the
+    /// port is really released before the process goes away.
+    fn shutdown_server(&mut self) {
+        if let Some(mut handle) = self.server.take() {
+            let _ = handle.commands.send(ServerCommand::Shutdown);
+            if let Some(join) = handle.join.take() {
+                let _ = join.join();
+            }
+        }
+        self.state = ServerState::Stopped;
     }
 
     fn restart_server(&mut self) {
@@ -611,18 +920,80 @@ impl App {
     }
 
     fn poll_server(&mut self) {
-        let mut finished = None;
+        let mut events = Vec::new();
         if let Some(handle) = &self.server {
-            if let Ok(res) = handle.result.try_recv() {
-                finished = Some(res);
+            while let Ok(ev) = handle.events.try_recv() {
+                events.push(ev);
             }
         }
-        if let Some(res) = finished {
-            self.server = None;
-            self.state = match res {
-                Ok(()) => ServerState::Stopped,
-                Err(e) => ServerState::Failed(e),
-            };
+        for ev in events {
+            match ev {
+                ServerEvent::Running => self.state = ServerState::Running,
+                ServerEvent::Stopped => {
+                    if matches!(self.state, ServerState::Starting) {
+                        // A stop landed after a start was queued;
+                        // the supervisor processes in order, so a
+                        // later Running will correct this.
+                        self.state = ServerState::Stopped;
+                    } else if matches!(self.state, ServerState::Running) {
+                        self.state = ServerState::Stopped;
+                    }
+                }
+                ServerEvent::Failed(e) => {
+                    if let Some(handle) = &mut self.server {
+                        handle.fingerprint = None;
+                    }
+                    self.state = ServerState::Failed(e);
+                }
+            }
+        }
+    }
+
+    /// Watchdog repairs: restart a dead bridge, re-enable a serve
+    /// handler that vanished. Only while the user wants to be
+    /// connected; a manual disconnect clears `desired` first.
+    fn poll_watchdog(&mut self) {
+        let mut events = Vec::new();
+        while let Ok(ev) = self.watchdog_events.try_recv() {
+            events.push(ev);
+        }
+        for ev in events {
+            if !matches!(self.tunnel_state, TunnelState::Active(_)) || self.config.user_disconnected
+            {
+                continue;
+            }
+            match ev {
+                WatchdogEvent::ServerDead => {
+                    if matches!(self.state, ServerState::Running | ServerState::Failed(_))
+                        && self.has_folders()
+                    {
+                        self.start_server_inner(true);
+                    }
+                }
+                WatchdogEvent::ServeDead => {
+                    if self.active_kind == Some(ConnectKind::Tailscale) {
+                        self.tunnel_state = TunnelState::Connecting(ConnectKind::Tailscale);
+                        let port = self.local_port();
+                        let tx = self.ts_tx.clone();
+                        std::thread::spawn(move || {
+                            let _ =
+                                tx.send(TsEvent::ServeDone(crate::tailscale::enable_serve(port)));
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_watchdog_desired(&self, desired: bool) {
+        self.watchdog.desired.store(desired, Ordering::SeqCst);
+        if desired {
+            self.watchdog
+                .local_port
+                .store(self.local_port(), Ordering::SeqCst);
+            self.watchdog
+                .https_port
+                .store(self.serve_https_port.unwrap_or(0), Ordering::SeqCst);
         }
     }
 
@@ -864,6 +1235,7 @@ impl App {
                     }
                     self.serve_https_port = Some(on.https_port);
                     self.active_kind = Some(ConnectKind::Tailscale);
+                    self.set_watchdog_desired(true);
                     self.ts_status = Some(crate::tailscale::TsStatus::Running {
                         dns_name: on
                             .url
@@ -893,6 +1265,7 @@ impl App {
     /// Disconnect whichever path is active. For Tailscale this turns
     /// off exactly our serve handler (never `serve reset`).
     fn stop_connection(&mut self) {
+        self.set_watchdog_desired(false);
         // Disconnect/Cancel by hand: remember it, so auto-connect
         // stays off until the user presses Connect again.
         self.auto_gen.fetch_add(1, Ordering::SeqCst);
@@ -911,6 +1284,7 @@ impl App {
 
     /// Synchronous best-effort disconnect for app exit.
     fn stop_connection_blocking(&mut self) {
+        self.set_watchdog_desired(false);
         if let Some(https_port) = self.serve_https_port.take() {
             let _ = crate::tailscale::disable_serve(https_port, self.local_port());
         }
@@ -1025,6 +1399,7 @@ impl App {
                     }
                     self.active_kind = Some(ConnectKind::PublicTunnel);
                     self.tunnel_state = TunnelState::Active(url);
+                    self.set_watchdog_desired(true);
                 }
                 TunnelEvent::Log(line) => {
                     if let Some(handle) = &mut self.tunnel {
@@ -1200,6 +1575,19 @@ impl App {
                 self.refresh_chats();
             }
             Err(e) => self.message = Some((format!("No se pudo enviar: {e:#}"), true)),
+        }
+    }
+
+    fn cancel_waiting_order(&mut self, chat_id: &str, message_id: &str) {
+        match cancel_order(&self.config_path, chat_id, message_id) {
+            Ok(()) => {
+                self.message = Some(("Orden cancelada.".into(), false));
+                self.last_chats_read = Instant::now() - Duration::from_secs(10);
+                self.refresh_chats();
+            }
+            Err(e) => {
+                self.message = Some((format!("No se pudo cancelar: {e:#}"), true));
+            }
         }
     }
 
@@ -1744,29 +2132,34 @@ impl App {
 
     /// Address + what to do with it, shared by setup and Home.
     fn connected_block(&mut self, ui: &mut egui::Ui, url: &str) {
+        // Honest state: the tunnel/serve being up is not enough,
+        // the bridge itself must be Running (bind confirmed).
+        let alive = matches!(self.state, ServerState::Running);
         ui.horizontal(|ui| {
-            status_dot(ui, pal().green);
+            status_dot(ui, if alive { pal().green } else { pal().amber });
             ui.label(
-                egui::RichText::new("Conectado")
-                    .size(16.0)
-                    .strong()
-                    .color(pal().ink),
+                egui::RichText::new(if alive {
+                    "Conectado"
+                } else {
+                    "Reconectando el puente…"
+                })
+                .size(16.0)
+                .strong()
+                .color(pal().ink),
             );
+            if !alive {
+                ui.spinner();
+            }
         });
         ui.add_space(12.0);
-        egui::Frame::new()
-            .fill(pal().bg)
-            .stroke(egui::Stroke::new(1.0, pal().border))
-            .corner_radius(12.0)
-            .inner_margin(egui::Margin::same(14))
-            .show(ui, |ui| {
-                ui.label(
-                    egui::RichText::new(url)
-                        .monospace()
-                        .size(15.0)
-                        .color(pal().accent),
-                );
-            });
+        egui::Frame::new().show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(url)
+                    .monospace()
+                    .size(15.0)
+                    .color(pal().accent),
+            );
+        });
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             let just_copied = self
@@ -2013,10 +2406,10 @@ impl App {
     }
 
     /// Rounded composer with the send button inside, like Claude.
-    fn composer(&mut self, ui: &mut egui::Ui, waiting: bool) {
+    fn composer(&mut self, ui: &mut egui::Ui, waiting: Option<(String, String)>) {
         egui::Frame::new()
             .fill(pal().card)
-            .stroke(egui::Stroke::new(1.0, pal().border))
+            .stroke(egui::Stroke::new(0.5, pal().border))
             .corner_radius(18.0)
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
@@ -2024,7 +2417,7 @@ impl App {
                 // (Dani's ask). Consume the key before the TextEdit
                 // sees it, or multiline would swallow it as newline.
                 let mut send_shortcut = false;
-                if waiting {
+                if waiting.is_some() {
                     self.composer_focused = false;
                 } else if self.composer_focused {
                     let ctrl_enter =
@@ -2038,9 +2431,9 @@ impl App {
                     }
                 }
                 let edit = ui.add_enabled(
-                    !waiting,
+                    waiting.is_none(),
                     egui::TextEdit::multiline(&mut self.chat_input)
-                        .hint_text(if waiting {
+                        .hint_text(if waiting.is_some() {
                             "Esperando respuesta de tu Muse…"
                         } else {
                             "Dile a tu Muse qué hacer…"
@@ -2051,11 +2444,11 @@ impl App {
                 );
                 self.composer_focused = edit.has_focus();
                 ui.horizontal(|ui| {
-                    if waiting {
+                    if waiting.is_some() {
                         ui.spinner();
                     }
                     ui.label(
-                        egui::RichText::new(if waiting {
+                        egui::RichText::new(if waiting.is_some() {
                             "Esperando respuesta de tu Muse…"
                         } else {
                             "Intro para enviar · Ctrl+Intro, salto de línea"
@@ -2063,9 +2456,15 @@ impl App {
                         .size(11.5)
                         .color(pal().muted),
                     );
+                    if let Some((chat_id, message_id)) = &waiting {
+                        let (chat_id, message_id) = (chat_id.clone(), message_id.clone());
+                        if quiet_button(ui, "Cancelar orden").clicked() {
+                            self.cancel_waiting_order(&chat_id, &message_id);
+                        }
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let send = ui.add_enabled(
-                            !waiting,
+                            waiting.is_none(),
                             egui::Button::new(
                                 egui::RichText::new(ph::ARROW_UP)
                                     .size(16.0)
@@ -2092,7 +2491,7 @@ impl App {
             .as_ref()
             .map(|c| c.messages.is_empty())
             .unwrap_or(true);
-        let waiting = active.as_ref().is_some_and(chat_waiting);
+        let waiting = active.as_ref().and_then(waiting_order);
         // Exact column rect: wrapping in ui.horizontal shrank the
         // height to the content, leaving the composer floating in
         // the upper third with a huge gap below (Dani's screenshot).
@@ -2126,7 +2525,7 @@ impl App {
                 ));
             });
             ui.add_space(24.0);
-            self.composer(ui, false);
+            self.composer(ui, None);
         } else {
             let chat = active.expect("non-empty chat");
             let composer_height = 118.0;
@@ -2164,6 +2563,7 @@ impl App {
                                     OrderStatus::Pending => ("Pendiente", pal().amber),
                                     OrderStatus::InProgress => ("En curso", pal().accent),
                                     OrderStatus::Done => ("Hecho", pal().green),
+                                    OrderStatus::Cancelled => ("Cancelada", pal().muted),
                                 };
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::TOP),
@@ -2198,6 +2598,201 @@ impl App {
             self.composer(ui, waiting);
         }
         self.message_line(ui);
+    }
+
+    /// One sidebar chat row plus its "…" menu: renombrar, fijar,
+    /// duplicar, exportar, mover a proyecto y eliminar, like
+    /// Claude's chat menu. Inline and quiet, no popups.
+    fn chat_sidebar_row(&mut self, ui: &mut egui::Ui, chat: &Chat, roots: &[String]) {
+        let id = chat.id.clone();
+        // Inline rename replaces the row.
+        if let Some((rename_id, draft)) = self.renaming_chat.clone() {
+            if rename_id == id {
+                let mut draft = draft;
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut draft)
+                        .desired_width(ui.available_width() - 14.0)
+                        .hint_text("Nombre del chat"),
+                );
+                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                self.renaming_chat = Some((id.clone(), draft.clone()));
+                ui.horizontal(|ui| {
+                    if quiet_button(ui, "Guardar").clicked() || enter {
+                        match rename_chat(&self.config_path, &id, &draft) {
+                            Ok(()) => self.renaming_chat = None,
+                            Err(e) => {
+                                self.message = Some((format!("No se pudo renombrar: {e:#}"), true));
+                            }
+                        }
+                        self.last_chats_read = Instant::now() - Duration::from_secs(10);
+                        self.refresh_chats();
+                    }
+                    if quiet_button(ui, "Cancelar").clicked() {
+                        self.renaming_chat = None;
+                    }
+                });
+                return;
+            }
+        }
+        let orders = chat
+            .messages
+            .iter()
+            .filter(|m| {
+                m.role == ChatRole::User
+                    && matches!(m.status, OrderStatus::Pending | OrderStatus::InProgress)
+            })
+            .count();
+        let label = if orders > 0 {
+            format!("{}  ·{orders}", truncate_label(&chat.title, 30))
+        } else {
+            truncate_label(&chat.title, 30)
+        };
+        let selected = self.page == Page::Chat && self.active_chat.as_deref() == Some(id.as_str());
+        let (clicked, menu_clicked, _) = recent_row(ui, &label, selected, chat.pinned);
+        if clicked {
+            self.active_chat = Some(id.clone());
+            self.page = Page::Chat;
+        }
+        if menu_clicked {
+            self.chat_menu = if self.chat_menu.as_deref() == Some(id.as_str()) {
+                None
+            } else {
+                Some(id.clone())
+            };
+            self.confirm_delete_chat = None;
+        }
+        if self.chat_menu.as_deref() != Some(id.as_str()) {
+            return;
+        }
+        egui::Frame::new().show(ui, |ui| {
+            ui.set_width(ui.available_width() - 14.0);
+            let mut close = false;
+            let mut refresh = false;
+            if quiet_button(ui, "Renombrar").clicked() {
+                self.renaming_chat = Some((id.clone(), chat.title.clone()));
+                close = true;
+            }
+            let pin_label = if chat.pinned { "Desfijar" } else { "Fijar" };
+            if quiet_button(ui, pin_label).clicked() {
+                if let Err(e) = set_chat_pinned(&self.config_path, &id, !chat.pinned) {
+                    self.message = Some((format!("{e:#}"), true));
+                }
+                refresh = true;
+                close = true;
+            }
+            if quiet_button(ui, "Duplicar").clicked() {
+                match duplicate_chat(&self.config_path, &id) {
+                    Ok(copy) => {
+                        self.active_chat = Some(copy.id);
+                        self.page = Page::Chat;
+                    }
+                    Err(e) => self.message = Some((format!("{e:#}"), true)),
+                }
+                refresh = true;
+                close = true;
+            }
+            if quiet_button(ui, "Exportar…").clicked() {
+                let safe: String = chat
+                    .title
+                    .chars()
+                    .map(|c| {
+                        if c.is_alphanumeric() || c == ' ' || c == '-' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Exportar chat")
+                    .set_file_name(format!("{}.md", safe.trim()))
+                    .add_filter("Markdown", &["md"])
+                    .save_file()
+                {
+                    match std::fs::write(&path, export_chat_markdown(chat)) {
+                        Ok(()) => {
+                            self.message =
+                                Some((format!("Chat exportado a {}", path.display()), false));
+                        }
+                        Err(e) => {
+                            self.message = Some((format!("No se pudo exportar: {e}"), true));
+                        }
+                    }
+                }
+                close = true;
+            }
+            if !roots.is_empty() {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Mover a proyecto")
+                        .size(11.5)
+                        .color(pal().muted),
+                );
+                for root in roots {
+                    let name = Path::new(root)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| root.clone());
+                    let mark = if chat.project.as_deref() == Some(root.as_str()) {
+                        "✓ "
+                    } else {
+                        ""
+                    };
+                    if quiet_button(ui, &format!("{mark}{name}")).clicked() {
+                        if let Err(e) = set_chat_project(&self.config_path, &id, Some(root)) {
+                            self.message = Some((format!("{e:#}"), true));
+                        }
+                        refresh = true;
+                        close = true;
+                    }
+                }
+                if chat.project.is_some() && quiet_button(ui, "Sin proyecto").clicked() {
+                    if let Err(e) = set_chat_project(&self.config_path, &id, None) {
+                        self.message = Some((format!("{e:#}"), true));
+                    }
+                    refresh = true;
+                    close = true;
+                }
+            }
+            ui.add_space(4.0);
+            if self.confirm_delete_chat.as_deref() == Some(id.as_str()) {
+                ui.label(
+                    egui::RichText::new("¿Eliminar este chat?")
+                        .size(12.5)
+                        .color(pal().amber),
+                );
+                ui.horizontal(|ui| {
+                    if secondary_button(ui, "Sí, eliminar").clicked() {
+                        match delete_chat(&self.config_path, &id) {
+                            Ok(()) => {
+                                if self.active_chat.as_deref() == Some(id.as_str()) {
+                                    self.active_chat = None;
+                                }
+                            }
+                            Err(e) => {
+                                self.message = Some((format!("No se pudo eliminar: {e:#}"), true));
+                            }
+                        }
+                        self.confirm_delete_chat = None;
+                        refresh = true;
+                        close = true;
+                    }
+                    if quiet_button(ui, "Cancelar").clicked() {
+                        self.confirm_delete_chat = None;
+                    }
+                });
+            } else if quiet_button(ui, "Eliminar").clicked() {
+                self.confirm_delete_chat = Some(id.clone());
+            }
+            if close {
+                self.chat_menu = None;
+            }
+            if refresh {
+                self.last_chats_read = Instant::now() - Duration::from_secs(10);
+                self.refresh_chats();
+            }
+        });
+        ui.add_space(4.0);
     }
 
     fn projects_page(&mut self, ui: &mut egui::Ui) {
@@ -2597,36 +3192,31 @@ impl App {
 
         ui.horizontal_top(|ui| {
             // File tree
-            egui::Frame::new()
-                .fill(pal().card)
-                .stroke(egui::Stroke::new(1.0, pal().border))
-                .corner_radius(16.0)
-                .inner_margin(egui::Margin::same(14))
-                .show(ui, |ui| {
-                    ui.set_width(250.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("editor_tree")
-                        .max_height(560.0)
-                        .show(ui, |ui| {
-                            if self.file_filter.is_empty() {
-                                self.editor_tree(ui, &project, 0);
-                            } else {
-                                let filter = self.file_filter.to_lowercase();
-                                for path in list_files_local(&project) {
-                                    let rel = path
-                                        .strip_prefix(&project)
-                                        .unwrap_or(&path)
-                                        .display()
-                                        .to_string();
-                                    if rel.to_lowercase().contains(&filter)
-                                        && quiet_button(ui, &rel).clicked()
-                                    {
-                                        self.open_file(path.clone());
-                                    }
+            egui::Frame::new().show(ui, |ui| {
+                ui.set_width(250.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("editor_tree")
+                    .max_height(560.0)
+                    .show(ui, |ui| {
+                        if self.file_filter.is_empty() {
+                            self.editor_tree(ui, &project, 0);
+                        } else {
+                            let filter = self.file_filter.to_lowercase();
+                            for path in list_files_local(&project) {
+                                let rel = path
+                                    .strip_prefix(&project)
+                                    .unwrap_or(&path)
+                                    .display()
+                                    .to_string();
+                                if rel.to_lowercase().contains(&filter)
+                                    && quiet_button(ui, &rel).clicked()
+                                {
+                                    self.open_file(path.clone());
                                 }
                             }
-                        });
-                });
+                        }
+                    });
+            });
             ui.add_space(14.0);
 
             // Tabs + editor
@@ -2775,33 +3365,28 @@ impl App {
                     }
                 }
                 ui.add_space(10.0);
-                egui::Frame::new()
-                    .fill(pal().bg)
-                    .stroke(egui::Stroke::new(1.0, pal().border))
-                    .corner_radius(12.0)
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .id_salt(format!("diff-{}", proposal.id))
-                            .max_height(280.0)
-                            .show(ui, |ui| {
-                                for line in proposal.diff.lines() {
-                                    let color = if line.starts_with("+ ") {
-                                        pal().green
-                                    } else if line.starts_with("- ") {
-                                        pal().red
-                                    } else {
-                                        pal().muted
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(line)
-                                            .monospace()
-                                            .size(12.5)
-                                            .color(color),
-                                    );
-                                }
-                            });
-                    });
+                egui::Frame::new().show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt(format!("diff-{}", proposal.id))
+                        .max_height(280.0)
+                        .show(ui, |ui| {
+                            for line in proposal.diff.lines() {
+                                let color = if line.starts_with("+ ") {
+                                    pal().green
+                                } else if line.starts_with("- ") {
+                                    pal().red
+                                } else {
+                                    pal().muted
+                                };
+                                ui.label(
+                                    egui::RichText::new(line)
+                                        .monospace()
+                                        .size(12.5)
+                                        .color(color),
+                                );
+                            }
+                        });
+                });
                 ui.add_space(12.0);
                 ui.horizontal(|ui| {
                     if primary_button(ui, &format!("{}  Approve", ph::CHECK)).clicked() {
@@ -2957,19 +3542,14 @@ impl App {
             ));
             ui.add_space(12.0);
             if self.show_token {
-                egui::Frame::new()
-                    .fill(pal().accent_soft)
-                    .stroke(egui::Stroke::new(1.0, pal().border))
-                    .corner_radius(12.0)
-                    .inner_margin(egui::Margin::same(14))
-                    .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new(&self.config.token)
-                                .monospace()
-                                .size(13.0)
-                                .color(pal().ink),
-                        );
-                    });
+                egui::Frame::new().show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new(&self.config.token)
+                            .monospace()
+                            .size(13.0)
+                            .color(pal().ink),
+                    );
+                });
                 ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new(
@@ -3394,6 +3974,7 @@ impl eframe::App for App {
                 .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
         }
         self.poll_server();
+        self.poll_watchdog();
         self.poll_tunnel();
         self.poll_tailscale();
         self.refresh_activity();
@@ -3430,184 +4011,173 @@ impl eframe::App for App {
         // the sidebar swallow the whole window in v0.6.0.
         egui::Panel::left("sidebar")
             .resizable(false)
-            .exact_size(240.0)
+            .exact_size(232.0)
             .frame(
                 egui::Frame::new()
                     .fill(pal().sidebar)
-                    .inner_margin(egui::Margin::same(10)),
+                    .inner_margin(egui::Margin::same(8)),
             )
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::hover());
-                    draw_mark(ui.painter(), rect.center(), 9.0);
-                    ui.label(serif("Muse Codex", 16.0));
+                        ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                    draw_mark(ui.painter(), rect.center(), 11.0);
+                    ui.label(serif("Muse Codex", 15.5));
                 });
                 ui.add_space(14.0);
-                if side_row(ui, ph::PLUS, "Nuevo", false) {
+                if ui
+                    .add_sized(
+                        [ui.available_width() - 4.0, 36.0],
+                        egui::Button::new(
+                            egui::RichText::new("＋  Nuevo chat")
+                                .size(14.0)
+                                .strong()
+                                .color(pal().on_accent),
+                        )
+                        .fill(pal().accent)
+                        .corner_radius(10.0),
+                    )
+                    .clicked()
+                {
                     self.new_chat();
                 }
-                if side_row(ui, ph::MAGNIFYING_GLASS, "Buscar", self.show_chat_search) {
-                    self.show_chat_search = !self.show_chat_search;
-                    self.page = Page::Chat;
-                }
-                if self.show_chat_search {
-                    ui.add_space(4.0);
-                    ui.add(
+                ui.add_space(2.0);
+                if ui
+                    .add(
                         egui::TextEdit::singleline(&mut self.chat_search)
                             .hint_text("Buscar chats…")
-                            .desired_width(f32::INFINITY),
-                    );
+                            .desired_width(ui.available_width() - 4.0),
+                    )
+                    .changed()
+                {
+                    self.page = Page::Chat;
                 }
-                if side_row(ui, ph::FOLDERS, "Proyectos", self.page == Page::Folders) {
-                    self.page = Page::Folders;
-                }
-                if side_row(ui, ph::CODE, "Editor", self.page == Page::Editor) {
-                    self.page = Page::Editor;
-                }
-                let pending = self.pending_count();
-                let approvals_label = if pending > 0 {
-                    format!("Aprobaciones ({pending})")
-                } else {
-                    "Aprobaciones".to_string()
-                };
-                if side_row(
-                    ui,
-                    ph::CHECK_CIRCLE,
-                    &approvals_label,
-                    self.page == Page::Approvals,
-                ) {
-                    self.page = Page::Approvals;
-                }
-                if side_row(ui, ph::PULSE, "Actividad", self.page == Page::Activity) {
-                    self.page = Page::Activity;
-                }
-                if side_row(ui, ph::HOUSE, "Inicio", self.page == Page::Status) {
-                    self.page = Page::Status;
-                }
-                if side_row(ui, ph::GEAR, "Ajustes", self.page == Page::Settings) {
-                    self.page = Page::Settings;
-                }
-
-                ui.add_space(14.0);
-                ui.label(
-                    egui::RichText::new("Recientes")
-                        .size(12.0)
-                        .color(pal().muted),
-                );
-                ui.add_space(4.0);
+                ui.add_space(2.0);
+                ui.add_space(16.0);
+                // Chats grouped like Claude: Fijados first, then one
+                // group per project folder, then the rest. Search
+                // matches titles and message text.
                 let query = self.chat_search.trim().to_lowercase();
-                let chats: Vec<(String, String, usize)> = self
+                let roots: Vec<String> = self
+                    .config
+                    .allowed_roots
+                    .iter()
+                    .map(|r| r.display().to_string())
+                    .collect();
+                let mut groups: Vec<(String, Vec<Chat>)> = Vec::new();
+                let matches_query = |c: &Chat| {
+                    query.is_empty()
+                        || c.title.to_lowercase().contains(&query)
+                        || c.messages
+                            .iter()
+                            .any(|m| m.text.to_lowercase().contains(&query))
+                };
+                let visible: Vec<Chat> = self
                     .chats
                     .iter()
                     .rev()
-                    .filter(|c| query.is_empty() || c.title.to_lowercase().contains(&query))
-                    .map(|c| {
-                        (
-                            c.id.clone(),
-                            truncate_label(&c.title, 30),
-                            c.messages
-                                .iter()
-                                .filter(|m| {
-                                    m.role == ChatRole::User && m.status != OrderStatus::Done
-                                })
-                                .count(),
-                        )
-                    })
+                    .filter(|c| matches_query(c))
+                    .cloned()
                     .collect();
+                let pinned: Vec<Chat> = visible.iter().filter(|c| c.pinned).cloned().collect();
+                if !pinned.is_empty() {
+                    groups.push(("Fijados".into(), pinned));
+                }
+                for root in &roots {
+                    let in_project: Vec<Chat> = visible
+                        .iter()
+                        .filter(|c| !c.pinned && c.project.as_deref() == Some(root.as_str()))
+                        .cloned()
+                        .collect();
+                    if !in_project.is_empty() {
+                        let name = Path::new(root)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| root.clone());
+                        groups.push((name, in_project));
+                    }
+                }
+                let rest: Vec<Chat> = visible
+                    .iter()
+                    .filter(|c| {
+                        !c.pinned
+                            && c.project
+                                .as_ref()
+                                .is_none_or(|project| !roots.contains(project))
+                    })
+                    .cloned()
+                    .collect();
+                if !rest.is_empty() || groups.is_empty() {
+                    groups.push(("Recientes".into(), rest));
+                }
                 // Reserve room for the bottom status block.
                 let list_height = (ui.available_height() - 92.0).max(60.0);
                 egui::ScrollArea::vertical()
                     .id_salt("sidebar_chats")
                     .max_height(list_height)
                     .show(ui, |ui| {
-                        if chats.is_empty() {
+                        for (group_name, chats) in &groups {
                             ui.label(
-                                egui::RichText::new("Sin chats todavía")
-                                    .size(12.5)
+                                egui::RichText::new(group_name)
+                                    .size(11.5)
                                     .color(pal().muted),
                             );
-                        }
-                        for (id, title, orders) in chats {
-                            let selected = self.page == Page::Chat
-                                && self.active_chat.as_deref() == Some(id.as_str());
-                            let label = if orders > 0 {
-                                format!("{title}  ·{orders}")
-                            } else {
-                                title
-                            };
-                            let (clicked, trash_clicked, _) = recent_row(ui, &label, selected);
-                            if clicked {
-                                self.active_chat = Some(id.clone());
-                                self.page = Page::Chat;
+                            ui.add_space(3.0);
+                            if chats.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("Sin chats todavía")
+                                        .size(12.5)
+                                        .color(pal().muted),
+                                );
                             }
-                            if trash_clicked {
-                                self.confirm_delete_chat = Some(id.clone());
+                            for chat in chats {
+                                self.chat_sidebar_row(ui, chat, &roots);
                             }
-                        }
-                        if let Some(id) = self.confirm_delete_chat.clone() {
-                            ui.add_space(6.0);
-                            ui.label(
-                                egui::RichText::new("¿Eliminar este chat?")
-                                    .size(12.5)
-                                    .color(pal().amber),
-                            );
-                            ui.horizontal(|ui| {
-                                if secondary_button(ui, "Sí, eliminar").clicked() {
-                                    match delete_chat(&self.config_path, &id) {
-                                        Ok(()) => {
-                                            if self.active_chat.as_deref() == Some(id.as_str()) {
-                                                self.active_chat = None;
-                                            }
-                                        }
-                                        Err(e) => {
-                                            self.message =
-                                                Some((format!("No se pudo eliminar: {e:#}"), true));
-                                        }
-                                    }
-                                    self.confirm_delete_chat = None;
-                                    self.last_chats_read = Instant::now() - Duration::from_secs(10);
-                                    self.refresh_chats();
-                                }
-                                if quiet_button(ui, "Cancelar").clicked() {
-                                    self.confirm_delete_chat = None;
-                                }
-                            });
+                            ui.add_space(10.0);
                         }
                     });
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                    ui.label(
-                        egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                            .size(11.5)
-                            .color(pal().muted),
-                    );
-                    let (pdot, ptext) = match self.config.permission_mode.as_str() {
-                        "full" => (pal().red, "Aprobación total"),
-                        "rules" => (pal().amber, "Reglas de permiso"),
-                        _ => (pal().green, "Preguntar siempre"),
-                    };
-                    ui.horizontal(|ui| {
-                        status_dot(ui, pdot);
-                        ui.label(egui::RichText::new(ptext).size(12.0).color(pal().muted));
-                    });
-                    let (dot, text) = match &self.tunnel_state {
-                        TunnelState::Active(_) if self.paused => (pal().amber, "En pausa"),
-                        TunnelState::Active(_) => (pal().green, "Conectado"),
-                        TunnelState::Connecting(_) => (pal().amber, "Conectando…"),
-                        TunnelState::Failed(_) => (pal().red, "Sin conexión"),
-                        TunnelState::Off => match &self.state {
-                            ServerState::Running if self.paused => (pal().amber, "En pausa"),
-                            ServerState::Running => (pal().green, "Listo"),
-                            ServerState::Waiting => (pal().amber, "Esperando"),
-                            ServerState::Stopped => (pal().muted, "Parado"),
-                            ServerState::Failed(_) => (pal().red, "Error"),
-                        },
-                    };
-                    ui.horizontal(|ui| {
-                        status_dot(ui, dot);
-                        ui.label(egui::RichText::new(text).size(12.0).color(pal().muted));
+                    egui::Frame::new().show(ui, |ui| {
+                        ui.set_width(ui.available_width() - 14.0);
+                        ui.label(
+                            egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                .size(11.5)
+                                .color(pal().muted),
+                        );
+                        let (pdot, ptext) = match self.config.permission_mode.as_str() {
+                            "full" => (pal().red, "Aprobación total"),
+                            "rules" => (pal().amber, "Reglas de permiso"),
+                            _ => (pal().green, "Preguntar siempre"),
+                        };
+                        ui.horizontal(|ui| {
+                            status_dot(ui, pdot);
+                            ui.label(egui::RichText::new(ptext).size(11.5).color(pal().muted));
+                        });
+                        let (dot, text) = match &self.tunnel_state {
+                            TunnelState::Active(_)
+                                if !matches!(self.state, ServerState::Running) =>
+                            {
+                                (pal().amber, "Reconectando…")
+                            }
+                            TunnelState::Active(_) if self.paused => (pal().amber, "En pausa"),
+                            TunnelState::Active(_) => (pal().green, "Conectado"),
+                            TunnelState::Connecting(_) => (pal().amber, "Conectando…"),
+                            TunnelState::Failed(_) => (pal().red, "Sin conexión"),
+                            TunnelState::Off => match &self.state {
+                                ServerState::Running if self.paused => (pal().amber, "En pausa"),
+                                ServerState::Running => (pal().green, "Listo"),
+                                ServerState::Starting => (pal().amber, "Arrancando…"),
+                                ServerState::Waiting => (pal().amber, "Esperando"),
+                                ServerState::Stopped => (pal().muted, "Parado"),
+                                ServerState::Failed(_) => (pal().red, "Error"),
+                            },
+                        };
+                        ui.horizontal(|ui| {
+                            status_dot(ui, dot);
+                            ui.label(egui::RichText::new(text).size(11.5).color(pal().muted));
+                        });
                     });
                 });
             });
@@ -3616,9 +4186,34 @@ impl eframe::App for App {
             .frame(
                 egui::Frame::new()
                     .fill(pal().bg)
-                    .inner_margin(egui::Margin::same(24)),
+                    .inner_margin(egui::Margin::symmetric(24, 16)),
             )
             .show(ui, |ui| {
+                // Top tabs, active one in an orange pill.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let pending = self.pending_count();
+                    let approvals = if pending > 0 {
+                        format!("Aprobaciones ({pending})")
+                    } else {
+                        "Aprobaciones".to_string()
+                    };
+                    let tabs: [(Page, String); 7] = [
+                        (Page::Chat, "Chat".into()),
+                        (Page::Folders, "Proyectos".into()),
+                        (Page::Editor, "Editor".into()),
+                        (Page::Approvals, approvals),
+                        (Page::Activity, "Actividad".into()),
+                        (Page::Status, "Inicio".into()),
+                        (Page::Settings, "Ajustes".into()),
+                    ];
+                    for (page, label) in tabs {
+                        if top_tab(ui, &label, self.page == page) {
+                            self.page = page;
+                        }
+                    }
+                });
+                ui.add_space(14.0);
                 // Slim banners, never cards.
                 if let Some(version) = self.update_available.clone() {
                     ui.horizontal(|ui| {
@@ -3693,7 +4288,7 @@ impl eframe::App for App {
         // Closing the app disconnects: public tunnel dies with its ssh,
         // and our Tailscale serve handler is turned off (only ours).
         self.stop_connection_blocking();
-        self.stop_server();
+        self.shutdown_server();
     }
 }
 
@@ -3883,7 +4478,7 @@ mod tests {
     /// and the nav rows take the available width. The sidebar must
     /// stay at 240 px and leave the rest to the central panel.
     #[test]
-    fn sidebar_stays_240px_and_central_panel_gets_the_rest() {
+    fn sidebar_stays_narrow_and_central_panel_gets_the_rest() {
         let ctx = egui::Context::default();
         let mut sidebar_width = 0.0;
         let mut central_width = 0.0;
@@ -3900,11 +4495,11 @@ mod tests {
             let mut output = ctx.run_ui(input.clone(), |ui| {
                 egui::Panel::left("sidebar")
                     .resizable(false)
-                    .exact_size(240.0)
+                    .exact_size(232.0)
                     .frame(
                         egui::Frame::new()
                             .fill(pal().sidebar)
-                            .inner_margin(egui::Margin::same(10)),
+                            .inner_margin(egui::Margin::same(8)),
                     )
                     .show(ui, |ui| {
                         sidebar_width = ui.max_rect().width();
@@ -3915,9 +4510,10 @@ mod tests {
                                 ui,
                                 "Prueba ·1 con un título muy largo que no cabe",
                                 true,
+                                true,
                             );
                             recent_right_edge = edge;
-                            recent_row(ui, "New chat", false);
+                            recent_row(ui, "New chat", false, false);
                         });
                     });
                 egui::CentralPanel::default().show(ui, |ui| {
@@ -3927,14 +4523,14 @@ mod tests {
             });
             output.textures_delta.clear();
         }
-        // 240 total - 20 margins - 1 separator line = 219 inner.
+        // 232 total - 16 margins - 1 separator line = 215 inner.
         assert!(
-            (sidebar_width - 219.0).abs() < 1.0,
-            "sidebar inner width should be 219, got {sidebar_width}"
+            (sidebar_width - 215.0).abs() < 1.0,
+            "sidebar inner width should be 215, got {sidebar_width}"
         );
         assert!(
-            recent_right_edge <= 230.0,
-            "trash must stay inside the 240px sidebar, right edge {recent_right_edge}"
+            recent_right_edge <= 224.0,
+            "menu button must stay inside the 232px sidebar, right edge {recent_right_edge}"
         );
         assert!(
             central_width > 1000.0,
@@ -3958,6 +4554,8 @@ mod tests {
             created: String::new(),
             updated: String::new(),
             messages,
+            pinned: false,
+            project: None,
         };
         assert!(!chat_waiting(&chat(vec![])));
         assert!(chat_waiting(&chat(vec![msg(
@@ -3976,6 +4574,11 @@ mod tests {
             msg(ChatRole::User, OrderStatus::Pending),
             msg(ChatRole::Muse, OrderStatus::Done),
         ])));
+        // Cancelled unlocks the composer.
+        assert!(!chat_waiting(&chat(vec![msg(
+            ChatRole::User,
+            OrderStatus::Cancelled
+        )])));
     }
 
     #[test]

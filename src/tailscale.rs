@@ -415,30 +415,52 @@ pub struct ServeOn {
 /// Connected: serve proxying to a dead 127.0.0.1 port is exactly
 /// the 502 Dani hit while the UI said Conectado. Retries briefly
 /// because the server thread may still be starting.
+/// One quick /health probe, no retries: the watchdog's heartbeat.
+pub fn bridge_answers_once(local_port: u16) -> bool {
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], local_port));
+    let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2)) else {
+        return false;
+    };
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    if stream
+        .write_all(b"GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
+        .is_err()
+    {
+        return false;
+    }
+    let mut buf = String::new();
+    stream.read_to_string(&mut buf).is_ok()
+        && (buf.starts_with("HTTP/1.1 200") || buf.starts_with("HTTP/1.0 200"))
+}
+
 pub fn bridge_answers(local_port: u16) -> bool {
     for attempt in 0..10 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(500));
         }
-        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], local_port));
-        let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-        else {
-            continue;
-        };
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        if stream
-            .write_all(b"GET /health HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n")
-            .is_err()
-        {
-            continue;
-        }
-        let mut buf = String::new();
-        let read_ok = stream.read_to_string(&mut buf).is_ok();
-        if read_ok && (buf.starts_with("HTTP/1.1 200") || buf.starts_with("HTTP/1.0 200")) {
+        if bridge_answers_once(local_port) {
             return true;
         }
     }
     false
+}
+
+/// Watchdog check: is our serve handler still up and still pointing
+/// at this bridge? None when the CLI cannot be read (do not act on
+/// a guess), Some(false) when it is definitely gone or taken over.
+pub fn serve_is_ours(https_port: u16, local_port: u16) -> Option<bool> {
+    let exe = find_tailscale()?;
+    let status = run_cli(
+        &exe,
+        &["serve", "status", "--json"],
+        Duration::from_secs(10),
+    )
+    .ok()?;
+    match serve_handler_proxy(&status.stdout, https_port) {
+        Some(Some(proxy)) => Some(is_our_proxy(&proxy, local_port)),
+        Some(None) => Some(false),
+        None => None,
+    }
 }
 
 /// Turn on `tailscale serve` for the bridge. Returns the https MagicDNS

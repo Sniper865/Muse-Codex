@@ -1190,6 +1190,7 @@ async fn search(
     } else {
         q.q.to_lowercase()
     };
+    let roots = state.config.canonical_roots();
     let (paths, walk_truncated) = walk(&dir, MAX_TREE_DEPTH, MAX_SEARCH_FILES);
     let mut matches: Vec<serde_json::Value> = Vec::new();
     let mut files_scanned = 0usize;
@@ -1198,13 +1199,23 @@ async fn search(
         if path.components().any(|c| c.as_os_str() == ".git") {
             continue;
         }
-        let Ok(meta) = std::fs::metadata(path) else {
+        // Canonicalize every file before reading it: walk() never
+        // descends into symlinked folders, but a symlinked *file*
+        // inside an allowed folder could still point outside the
+        // allow-list and leak its contents through search matches.
+        let Ok(canonical) = std::fs::canonicalize(path) else {
+            continue;
+        };
+        if !roots.iter().any(|r| canonical.starts_with(r)) {
+            continue;
+        }
+        let Ok(meta) = std::fs::metadata(&canonical) else {
             continue;
         };
         if !meta.is_file() || meta.len() > state.config.max_read_bytes {
             continue;
         }
-        let Ok(bytes) = std::fs::read(path) else {
+        let Ok(bytes) = std::fs::read(&canonical) else {
             continue;
         };
         if bytes.contains(&0) {
@@ -2286,6 +2297,9 @@ pub enum OrderStatus {
     Pending,
     InProgress,
     Done,
+    /// Cancelled by the user in the window: never executed, and
+    /// excluded from the inbox so the Muse never picks it up.
+    Cancelled,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2306,6 +2320,13 @@ pub struct Chat {
     pub updated: String,
     #[serde(default)]
     pub messages: Vec<ChatMessage>,
+    /// Pinned chats stay at the top of the sidebar (v0.6.5).
+    #[serde(default)]
+    pub pinned: bool,
+    /// Project folder this chat belongs to, for grouping in the
+    /// sidebar. Display/organisation only; it grants no access.
+    #[serde(default)]
+    pub project: Option<String>,
 }
 
 pub fn chats_path(config_path: &Path) -> PathBuf {
@@ -2348,6 +2369,8 @@ pub fn create_chat(config_path: &Path, title: Option<&str>) -> Result<Chat> {
         created: now.clone(),
         updated: now,
         messages: Vec::new(),
+        pinned: false,
+        project: None,
     };
     chats.push(chat.clone());
     if chats.len() > 100 {
@@ -2370,6 +2393,108 @@ pub fn delete_chat(config_path: &Path, chat_id: &str) -> Result<()> {
     save_chats(&file, &chats)
 }
 
+fn with_chat<T>(
+    config_path: &Path,
+    chat_id: &str,
+    change: impl FnOnce(&mut Chat) -> Result<T>,
+) -> Result<T> {
+    let _lock = CHATS_LOCK.lock().unwrap();
+    let file = chats_path(config_path);
+    let mut chats = load_chats(&file);
+    let chat = chats
+        .iter_mut()
+        .find(|c| c.id == chat_id)
+        .context("chat not found")?;
+    let out = change(chat)?;
+    chat.updated = chrono::Utc::now().to_rfc3339();
+    save_chats(&file, &chats)?;
+    Ok(out)
+}
+
+pub fn rename_chat(config_path: &Path, chat_id: &str, title: &str) -> Result<()> {
+    let title: String = title.trim().chars().take(80).collect();
+    if title.is_empty() {
+        anyhow::bail!("el nombre no puede estar vacío");
+    }
+    with_chat(config_path, chat_id, |chat| {
+        chat.title = title;
+        Ok(())
+    })
+}
+
+pub fn set_chat_pinned(config_path: &Path, chat_id: &str, pinned: bool) -> Result<()> {
+    with_chat(config_path, chat_id, |chat| {
+        chat.pinned = pinned;
+        Ok(())
+    })
+}
+
+pub fn set_chat_project(config_path: &Path, chat_id: &str, project: Option<&str>) -> Result<()> {
+    let project = project.map(str::to_string);
+    with_chat(config_path, chat_id, |chat| {
+        chat.project = project;
+        Ok(())
+    })
+}
+
+/// Duplicate a chat with fresh ids. Pending orders become Done in
+/// the copy so duplicating never re-runs an order.
+pub fn duplicate_chat(config_path: &Path, chat_id: &str) -> Result<Chat> {
+    let _lock = CHATS_LOCK.lock().unwrap();
+    let file = chats_path(config_path);
+    let mut chats = load_chats(&file);
+    let source = chats
+        .iter()
+        .find(|c| c.id == chat_id)
+        .context("chat not found")?
+        .clone();
+    let now = chrono::Utc::now().to_rfc3339();
+    let copy = Chat {
+        id: generate_token()[..16].to_string(),
+        title: format!("{} (copia)", source.title),
+        created: now.clone(),
+        updated: now,
+        messages: source
+            .messages
+            .into_iter()
+            .map(|mut m| {
+                m.id = generate_token()[..16].to_string();
+                if m.role == ChatRole::User
+                    && matches!(m.status, OrderStatus::Pending | OrderStatus::InProgress)
+                {
+                    m.status = OrderStatus::Done;
+                }
+                m
+            })
+            .collect(),
+        pinned: false,
+        project: source.project,
+    };
+    chats.push(copy.clone());
+    if chats.len() > 100 {
+        let excess = chats.len() - 100;
+        chats.drain(..excess);
+    }
+    save_chats(&file, &chats)?;
+    Ok(copy)
+}
+
+/// The chat as Markdown, for Export in the window.
+pub fn export_chat_markdown(chat: &Chat) -> String {
+    let mut out = format!("# {}\n\n", chat.title);
+    if let Some(project) = &chat.project {
+        out.push_str(&format!("Proyecto: `{project}`\n\n"));
+    }
+    for message in &chat.messages {
+        let who = match message.role {
+            ChatRole::User => "Tú",
+            ChatRole::Muse => "Tu Muse",
+        };
+        out.push_str(&format!("## {who}\n\n{}\n\n", message.text));
+    }
+    out
+}
+
 /// Append a user order from the window. The first message names the chat.
 pub fn add_user_message(config_path: &Path, chat_id: &str, text: &str) -> Result<ChatMessage> {
     let text = text.trim();
@@ -2383,7 +2508,9 @@ pub fn add_user_message(config_path: &Path, chat_id: &str, text: &str) -> Result
         .iter_mut()
         .find(|c| c.id == chat_id)
         .context("chat not found")?;
-    if chat.messages.is_empty() {
+    if chat.messages.is_empty() && chat.title == "New chat" {
+        // First message names the chat, unless the user already
+        // renamed it by hand.
         chat.title = text.chars().take(48).collect();
     }
     let message = ChatMessage {
@@ -2418,7 +2545,14 @@ fn add_muse_reply(
         .context("chat not found")?;
     if let Some(message_id) = in_reply_to {
         for message in chat.messages.iter_mut() {
-            if message.id == message_id {
+            // A cancelled order stays cancelled even if a reply
+            // races in afterwards.
+            if message.id == message_id
+                && matches!(
+                    message.status,
+                    OrderStatus::Pending | OrderStatus::InProgress
+                )
+            {
                 message.status = OrderStatus::Done;
             }
         }
@@ -2443,6 +2577,14 @@ fn set_order_status(config_path: &Path, message_id: &str, status: OrderStatus) -
     for chat in chats.iter_mut() {
         for message in chat.messages.iter_mut() {
             if message.id == message_id && message.role == ChatRole::User {
+                // Done and Cancelled are final: an ack racing in
+                // after the user cancelled must not resurrect the
+                // order into the inbox.
+                if matches!(message.status, OrderStatus::Done | OrderStatus::Cancelled)
+                    && message.status != status
+                {
+                    anyhow::bail!("order already finished");
+                }
                 message.status = status;
                 chat.updated = chrono::Utc::now().to_rfc3339();
                 return save_chats(&file, &chats);
@@ -2450,6 +2592,33 @@ fn set_order_status(config_path: &Path, message_id: &str, status: OrderStatus) -
         }
     }
     anyhow::bail!("message not found")
+}
+
+/// Cancel a pending or in-progress order from the window. The order
+/// stays in the chat marked Cancelled, the composer unlocks, and
+/// pending_orders() no longer returns it, so the Muse never runs it.
+pub fn cancel_order(config_path: &Path, chat_id: &str, message_id: &str) -> Result<()> {
+    let _lock = CHATS_LOCK.lock().unwrap();
+    let file = chats_path(config_path);
+    let mut chats = load_chats(&file);
+    let chat = chats
+        .iter_mut()
+        .find(|c| c.id == chat_id)
+        .context("chat not found")?;
+    let message = chat
+        .messages
+        .iter_mut()
+        .find(|m| m.id == message_id && m.role == ChatRole::User)
+        .context("message not found")?;
+    if !matches!(
+        message.status,
+        OrderStatus::Pending | OrderStatus::InProgress
+    ) {
+        anyhow::bail!("order already finished");
+    }
+    message.status = OrderStatus::Cancelled;
+    chat.updated = chrono::Utc::now().to_rfc3339();
+    save_chats(&file, &chats)
 }
 
 /// Pending and in-progress user orders, oldest first.
@@ -2471,7 +2640,12 @@ fn pending_orders(config_path: &Path) -> Vec<serde_json::Value> {
     let mut orders = Vec::new();
     for chat in &chats {
         for message in &chat.messages {
-            if message.role == ChatRole::User && message.status != OrderStatus::Done {
+            if message.role == ChatRole::User
+                && matches!(
+                    message.status,
+                    OrderStatus::Pending | OrderStatus::InProgress
+                )
+            {
                 orders.push(serde_json::json!({
                     "chat_id": chat.id,
                     "chat_title": chat.title,
@@ -2607,10 +2781,17 @@ pub async fn serve(config: Config, config_path: &Path) -> Result<()> {
     .await
 }
 
-pub async fn serve_with_shutdown<F>(config: Config, config_path: &Path, shutdown: F) -> Result<()>
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
+/// A server whose port is already bound. Binding is split from
+/// serving so the GUI supervisor can report Running only after the
+/// bind really succeeded (v0.6.4 claimed Running the moment the
+/// thread spawned, so a second start that died on AddrInUse still
+/// showed Conectado while nothing answered).
+pub struct BoundServer {
+    listener: tokio::net::TcpListener,
+    state: AppState,
+}
+
+pub async fn bind_server(config: Config, config_path: &Path) -> Result<BoundServer> {
     let bind = normalize_bind(&config.bind);
     validate_bind(&bind)?;
     let roots = config.canonical_roots();
@@ -2621,13 +2802,43 @@ where
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
         .with_context(|| format!("cannot bind {bind}"))?;
-    axum::serve(
-        listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown)
-    .await?;
-    Ok(())
+    Ok(BoundServer { listener, state })
+}
+
+impl BoundServer {
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
+    pub async fn run<F>(self, shutdown: F) -> Result<()>
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        axum::serve(
+            self.listener,
+            router(self.state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(shutdown)
+        .await?;
+        Ok(())
+    }
+}
+
+/// True when a bind failure is just the previous server still
+/// releasing the port; the supervisor retries those briefly.
+pub fn is_addr_in_use(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::AddrInUse)
+    })
+}
+
+pub async fn serve_with_shutdown<F>(config: Config, config_path: &Path, shutdown: F) -> Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    bind_server(config, config_path).await?.run(shutdown).await
 }
 
 /// Generate a random hex token (32 bytes = 64 hex chars).

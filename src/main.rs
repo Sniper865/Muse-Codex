@@ -84,6 +84,33 @@ fn cmd_status(config_path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Single instance (v0.6.5): a second double-click used to open a
+/// second window whose server fought the first one for the port.
+/// A named mutex makes the second launch exit quietly; the first
+/// window keeps serving. The handle is leaked on purpose: it must
+/// live as long as the process.
+#[cfg(windows)]
+fn acquire_single_instance() -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    let name: Vec<u16> = "Local\\MuseCodex.SingleInstance"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let handle = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if handle.is_null() {
+            return true; // Cannot tell: do not block the app.
+        }
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
+}
+
+#[cfg(not(windows))]
+fn acquire_single_instance() -> bool {
+    true
+}
+
 #[cfg(windows)]
 fn attach_parent_console() {
     // ATTACH_PARENT_PROCESS = -1. Ignore failure (e.g. double-click).
@@ -108,6 +135,9 @@ async fn main() -> Result<()> {
         // first run, then open the GUI. The server auto-starts once a
         // folder is authorized. No terminal commands needed.
         None => {
+            if !acquire_single_instance() {
+                return Ok(());
+            }
             let (config, first_run) = ensure_config(&config_path)?;
             gui::run(config, config_path, first_run, cli.minimized)
         }
@@ -118,6 +148,9 @@ async fn main() -> Result<()> {
             musecodex::serve(config, &config_path).await
         }
         Some(Command::Gui) => {
+            if !acquire_single_instance() {
+                return Ok(());
+            }
             let (config, first_run) = ensure_config(&config_path)?;
             gui::run(config, config_path, first_run, cli.minimized)
         }
