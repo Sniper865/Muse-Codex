@@ -721,3 +721,74 @@ fn auto_connect_defaults_and_disconnect_memory() {
     assert!(cfg.connected_once());
     assert!(cfg.should_auto_connect());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn search_does_not_leak_symlinked_file_outside_allowlist() {
+    let fx = fixture();
+    std::fs::write(fx.outside.join("leak.txt"), "secreto-fuera\n").unwrap();
+    std::os::unix::fs::symlink(fx.outside.join("leak.txt"), fx.root.join("enlace.txt")).unwrap();
+    let (status, body) = get_json(
+        app(&fx, false, 1024),
+        &format!("/v1/search?path={}&q=secreto-fuera", enc(&fx.root)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["matches"].as_array().unwrap().len(),
+        0,
+        "symlinked file outside the allow-list must not leak through search"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_order_leaves_inbox_and_cannot_be_resurrected() {
+    let fx = fixture();
+    let config_path = fx._dir.join("musecodex.toml");
+    let chat = musecodex::create_chat(&config_path, None).unwrap();
+    let order = musecodex::add_user_message(&config_path, &chat.id, "Borra todo").unwrap();
+    musecodex::cancel_order(&config_path, &chat.id, &order.id).unwrap();
+    let (_, body) = get_json(app(&fx, false, 1024), "/v1/inbox").await;
+    assert_eq!(body["orders"].as_array().unwrap().len(), 0);
+    // An ack racing in after the cancel must not resurrect it.
+    let (status, _) = post_json(
+        app(&fx, false, 1024),
+        "/v1/inbox/ack",
+        serde_json::json!({"message_id": order.id, "status": "in_progress"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let chats = musecodex::load_chats(&musecodex::chats_path(&config_path));
+    assert_eq!(
+        chats[0].messages[0].status,
+        musecodex::OrderStatus::Cancelled
+    );
+    // Cancelling twice is an error, not a silent success.
+    assert!(musecodex::cancel_order(&config_path, &chat.id, &order.id).is_err());
+}
+
+#[test]
+fn chat_rename_pin_project_duplicate_and_export() {
+    let fx = fixture();
+    let config_path = fx._dir.join("musecodex.toml");
+    let chat = musecodex::create_chat(&config_path, None).unwrap();
+    musecodex::rename_chat(&config_path, &chat.id, "Mi proyecto").unwrap();
+    // A hand-renamed empty chat keeps its name after the first order.
+    musecodex::add_user_message(&config_path, &chat.id, "Haz algo").unwrap();
+    musecodex::set_chat_pinned(&config_path, &chat.id, true).unwrap();
+    musecodex::set_chat_project(&config_path, &chat.id, Some("C:\\Docs\\Prueba")).unwrap();
+    let chats = musecodex::load_chats(&musecodex::chats_path(&config_path));
+    assert_eq!(chats[0].title, "Mi proyecto");
+    assert!(chats[0].pinned);
+    assert_eq!(chats[0].project.as_deref(), Some("C:\\Docs\\Prueba"));
+    // Duplicate: fresh ids, pending order becomes Done in the copy.
+    let copy = musecodex::duplicate_chat(&config_path, &chat.id).unwrap();
+    assert_ne!(copy.id, chat.id);
+    assert_eq!(copy.title, "Mi proyecto (copia)");
+    assert_eq!(copy.messages[0].status, musecodex::OrderStatus::Done);
+    assert!(!copy.pinned);
+    let md = musecodex::export_chat_markdown(&chats[0]);
+    assert!(md.contains("# Mi proyecto"));
+    assert!(md.contains("Haz algo"));
+    assert!(musecodex::rename_chat(&config_path, &chat.id, "  ").is_err());
+}
